@@ -1,0 +1,58 @@
+# 真实 RTSP 接入模板：改 uri / 分辨率 / 帧率 / ROI 后直接启动
+# 用法（开发板上）：
+#   python3 scripts/rtsp_probe.py "rtsp://user:pass@IP:554/stream"
+#   python3 scripts/run_demo.py --config config/site.rtsp.yaml \
+#     --detector onnx --loop --port 18083 --data /opt/Public_Security/data-rtsp
+
+site_id: rtsp-site-01
+config_version: site.rtsp-v1
+
+tokens:
+  admin: demo-admin-token
+  config: demo-config-token
+  duty: demo-duty-token
+  traffic: demo-traffic-token
+
+cameras:
+  # 换成现场 RTSP 地址；建议先跑 scripts/rtsp_probe.py 确认板子可访问
+  - {camera_id: cam-rtsp-01, source: rtsp,
+     uri: rtsp://admin:123456@192.168.1.82:554/Streaming/Channels/102,
+     width: 704, height: 576, fps: 10}
+
+scenarios:
+  - scenario: F01
+    camera_id: cam-rtsp-01
+    rule_version: f01-rtsp-v1
+    zones:
+      # 按画面重新标定：先在 WebUI/截图上取点，再改这里
+      - {zone_id: 人员聚集区, kind: polygon, points: [[0.05, 0.30], [0.95, 0.30], [0.95, 0.95], [0.05, 0.95]], attrs: {label: 人员聚集区, category: watch}}
+    params: {warn_n: 8, warn_s: 2, esc_n: 12, esc_s: 2, rec_n: 3, rec_s: 2, cooldown_s: 1}
+
+models:
+  detector:
+    backend: onnx
+    path: /var/lib/models/yolov8n.q.onnx
+    input_size: 640
+    threads: 8
+    conf: 0.25
+    iou: 0.45
+  pose:
+    path: /var/lib/models/rtmpose-t/end2end.onnx
+    threads: 8
+  vlm:
+    gguf: /var/lib/models/vlm/Qwen3VL/Qwen3VL-4B-Instruct-Q4_K_M.gguf
+    mmproj: /var/lib/models/vlm/Qwen3VL/mmproj-Qwen3VL-4B-Instruct-F16.gguf
+
+signal:
+  mode: "shadow"
+  junctions:
+    jct-demo:
+      approaches: [east]
+      phases:
+        P1: {approaches: [east], min_green: 4, max_green: 12}
+      yellow_s: 1.0
+      all_red_s: 0.5
+
+notify:
+  webhook_url: ""
+  timeout_s: 2
