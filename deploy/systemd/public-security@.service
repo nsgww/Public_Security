@@ -1,0 +1,42 @@
+# K3 公共安全边缘服务模板单元。
+#
+# 实例名取场景代号：public-security@F01 / F02 / F03。
+# 每个实例对应 /opt/Public_Security/<实例>_Public_Security，
+# 端口由各项目 start.sh 固定（F01=18101、F02=18102、F03=18103）。
+#
+# 安装：sudo bash deploy/install_services.sh
+
+[Unit]
+Description=K3 Public Security edge service (%i)
+Documentation=file:/opt/Public_Security/deploy/README.md
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=bianbu
+Group=bianbu
+WorkingDirectory=/opt/Public_Security/%i_Public_Security
+
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-/opt/Public_Security/deploy/%i.env
+
+ExecStart=/bin/bash /opt/Public_Security/%i_Public_Security/start.sh run
+
+Restart=always
+RestartSec=5
+TimeoutStartSec=180
+TimeoutStopSec=20
+KillMode=control-group
+KillSignal=SIGTERM
+
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=public-security-%i
+
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

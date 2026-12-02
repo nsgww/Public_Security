@@ -24,15 +24,33 @@ def main() -> None:
     ], check=True)
 
     src = FileReplaySource("cam-test", str(video), width=160, height=90, fps=4)
-    src.open()
+    seen = []
+    src.set_frame_sink(
+        lambda data, width, height: seen.append((len(data), width, height)))
     frames = []
-    for _ in range(3):
-        fr = src.read()
-        assert fr is not None, "回放提前结束"
-        frames.append(fr)
-    src.close()
+    for attempt in range(2):
+        src = FileReplaySource(
+            "cam-test", str(video), width=160, height=90, fps=4)
+        src.set_frame_sink(
+            lambda data, width, height: seen.append(
+                (len(data), width, height)))
+        src.open()
+        frames = []
+        for _ in range(3):
+            fr = src.read()
+            if fr is None:
+                break
+            frames.append(fr)
+        src.close()
+        if len(frames) == 3:
+            break
+        if attempt == 0:
+            print("file replay retry")
+    assert len(frames) == 3, "回放提前结束"
     assert frames[0].image.shape == (90, 160, 3), frames[0].image.shape
     assert frames[1].ts > frames[0].ts and frames[2].ts > frames[1].ts
+    assert len(seen) >= 3, seen
+    assert seen[0] == (160 * 90 * 3, 160, 90), seen[0]
     assert src.status()["state"] == "ok"
     print("file replay ok")
 

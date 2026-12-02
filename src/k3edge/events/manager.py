@@ -9,12 +9,14 @@ event_new 开新一轮（新 ID），recover/close 结束当前关联键。
 """
 from __future__ import annotations
 
+from datetime import datetime
 import queue
 import threading
 
 from ..domain import Event, EventStage, iso_from_ts
 from ..rules.engine import RuleHit
 from .evidence import save_snapshot
+from .privacy import protect_people
 from .store import EventStore
 
 _STAGE_BY_KIND = {
@@ -27,16 +29,32 @@ _STAGE_BY_KIND = {
 
 class EventManager:
     def __init__(self, store: EventStore, evidence_dir: str, site_id: str,
-                 notify_cb=None, audit=None, clip_recorder=None):
+                 notify_cb=None, audit=None, clip_recorder=None,
+                 vlm_reviewer=None):
         self.store = store
         self.evidence_dir = evidence_dir
         self.site_id = site_id
         self._notify_cb = notify_cb
         self._audit = audit
         self._clip_recorder = clip_recorder
+        self._vlm_reviewer = vlm_reviewer
         self._by_key: dict[str, str] = {}   # 关联键 -> event_id
         self._subs: list[queue.Queue] = []
         self._lock = threading.Lock()
+        self._restore_open_keys()
+
+    def _restore_open_keys(self) -> None:
+        """重启后恢复活动事件关联，保证升级/恢复仍能闭合原事件。"""
+        for ev in self.store.open_events():
+            key = str(ev.detail.get("key", "") or "")
+            if not key:
+                zone_kind = str(ev.detail.get("zone_kind", "") or "")
+                if ev.scenario == "F01" and ev.zone_id and zone_kind:
+                    key = f"F01:{zone_kind}:{ev.zone_id}"
+                elif ev.scenario == "F02" and ev.zone_id:
+                    key = f"F02:{ev.zone_id}"
+            if key and key not in self._by_key:
+                self._by_key[key] = ev.event_id
 
     # ---------------- SSE 订阅 ----------------
 
@@ -67,7 +85,7 @@ class EventManager:
 
     def on_hit(self, hit: RuleHit, *, camera_id: str, scenario: str,
                rule_version: str, model_version: str, frame=None,
-               fps: float = 10.0) -> Event | None:
+               fps: float = 10.0, detections=None) -> Event | None:
         stage = _STAGE_BY_KIND.get(hit.kind)
         if stage is None:
             return None
@@ -83,12 +101,21 @@ class EventManager:
                 count=int(p.get("count", 0)), peak=int(p.get("peak", p.get("count", 0))),
                 quality=dict(p.get("quality", {})),
                 detail={k: v for k, v in p.items()
-                        if k in ("track_id", "candidate", "reason")},
+                        if k in ("track_id", "candidate", "reason",
+                                 "zone_kind", "density_per_m2",
+                                 "peak_density_per_m2", "active_windows",
+                                 "lane_id", "uncertain", "review_reasons",
+                                 "phase", "phase_mode", "phase_source_ts",
+                                 "phase_known", "timeline", "manual_takeover",
+                                 "speed", "ped_in_conflict", "group_id")},
             )
+            ev.detail["duration_s"] = 0.0
             ev.detail["history"] = [{"stage": stage.value, "ts": ev.event_time}]
+            ev.detail["key"] = key
+            ev.detail["last_ts"] = ev.event_time
             if key:
                 self._by_key[key] = ev.event_id
-            self._attach_evidence(ev, frame, "new", fps)
+            self._attach_evidence(ev, frame, "new", fps, detections)
             self.store.upsert(ev)
             self._publish(ev)
             return ev
@@ -108,39 +135,120 @@ class EventManager:
             ev.peak = max(ev.peak, int(p["count"]))
         if "reason" in p:
             ev.detail["reason"] = p["reason"]
+        if stage in (EventStage.NEW, EventStage.ESCALATED):
+            for field in ("density_per_m2", "peak_density_per_m2",
+                          "zone_kind"):
+                if field in p:
+                    ev.detail[field] = p[field]
+            if p.get("quality"):
+                ev.quality.update(dict(p["quality"]))
+        occurred_at = iso_from_ts(hit.ts)
+        ev.detail["last_ts"] = occurred_at
         ev.detail.setdefault("history", []).append(
-            {"stage": stage.value, "ts": iso_from_ts(hit.ts)})
-        self._attach_evidence(ev, frame, stage.value, fps)
+            {"stage": stage.value, "ts": occurred_at,
+             "count": ev.count, "peak": ev.peak})
+        history = ev.detail.get("history", [])
+        if history:
+            try:
+                started = datetime.fromisoformat(history[0]["ts"])
+                current = datetime.fromisoformat(occurred_at)
+                ev.detail["duration_s"] = round(
+                    max(0.0, (current - started).total_seconds()), 1)
+            except (KeyError, TypeError, ValueError):
+                pass
+        self._attach_evidence(ev, frame, stage.value, fps, detections)
         if stage in (EventStage.RECOVERED, EventStage.CLOSED):
             self._by_key.pop(key, None)
         self.store.upsert(ev)
         self._publish(ev)
         return ev
 
-    def _attach_evidence(self, ev: Event, frame, tag: str, fps: float) -> None:
+    def close_open_for_threshold_change(
+            self, *, camera_id: str, scenario: str,
+            categories: set[str] | None = None,
+            by: str = "system") -> list[Event]:
+        """阈值变更时结束旧一轮活动事件，避免旧门限事件继续占用列表。"""
+        closed = []
+        stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        reason = "zone_changed" if by == "zone_update" else "threshold_changed"
+        for ev in self.store.open_events(
+                scenario=scenario, camera_id=camera_id):
+            zone_kind = str(ev.detail.get("zone_kind", "") or "")
+            if categories is not None and zone_kind not in categories:
+                continue
+            ev.stage = EventStage.CLOSED
+            ev.ack_by = by
+            ev.ack_note = "threshold_changed"
+            ev.detail["close_reason"] = reason
+            ev.ack_note = reason
+            ev.detail["last_ts"] = stamp
+            ev.detail.setdefault("history", []).append({
+                "stage": EventStage.CLOSED.value,
+                "ts": stamp,
+                "by": by,
+                "reason": reason,
+            })
+            self.store.upsert(ev)
+            closed.append(ev)
+        open_ids = {
+            ev.event_id for ev in self.store.open_events(
+                scenario=scenario, camera_id=camera_id)
+        }
+        self._by_key = {
+            key: event_id for key, event_id in self._by_key.items()
+            if event_id in open_ids
+        }
+        if self._audit is not None:
+            self._audit.log(
+                by, "threshold_change_event_close",
+                camera_id=camera_id, scenario=scenario,
+                reason=reason,
+                event_ids=[ev.event_id for ev in closed])
+        return closed
+
+    def _attach_evidence(self, ev: Event, frame, tag: str, fps: float,
+                         detections=None) -> None:
         image = frame.image if frame is not None else None
+        if image is not None and ev.scenario == "F01":
+            image, protected = protect_people(image, detections)
+            ev.detail["privacy"] = {
+                "method": "head_region_blur",
+                "regions": protected,
+            }
+        if ev.scenario == "F01" and tag != "new":
+            return
         path, digest = save_snapshot(image, self.evidence_dir, ev.event_id, tag)
         if path:
             ev.evidence_ref = path
             ev.detail.setdefault("evidence", []).append(
                 {"stage": tag, "kind": "snapshot", "path": path, "sha256": digest})
         if self._clip_recorder is not None and image is not None:
+            trigger_ts = frame.ts if frame is not None else None
             self._clip_recorder.submit(ev.camera_id, ev.event_id, tag, fps,
+                                       trigger_ts=trigger_ts,
                                        done_cb=self._on_clip_done)
+        if (self._vlm_reviewer is not None and path
+                and ev.stage is EventStage.NEW):
+            self._vlm_reviewer.submit(ev.event_id, path)
 
     def _on_clip_done(self, event_id: str, tag: str, path: str,
-                      digest: str, duration_s: float) -> None:
+                      digest: str, duration_s: float,
+                      truncated: bool = False, start_iso: str = "",
+                      end_iso: str = "", source_uri: str = "") -> None:
         ev = self.store.get(event_id)
         if ev is None:
             return
         ev.detail.setdefault("evidence", []).append({
             "stage": f"{tag}_clip", "kind": "clip", "path": path,
             "sha256": digest, "duration_s": duration_s,
+            "truncated": truncated, "start_iso": start_iso,
+            "end_iso": end_iso, "source_uri": source_uri,
         })
         self.store.upsert(ev)
         if self._audit is not None:
             self._audit.log("evidence", "clip_saved", event_id=event_id,
-                            tag=tag, path=path, sha256=digest)
+                            tag=tag, path=path, sha256=digest,
+                            truncated=truncated)
 
     # ---------------- 人工处置 ----------------
 

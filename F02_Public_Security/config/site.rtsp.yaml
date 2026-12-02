@@ -1,0 +1,90 @@
+# RTSP 接入模板：填入现场地址和凭据后再启动
+# 用法（开发板上）：
+#   python3 scripts/rtsp_probe.py "rtsp://user:pass@IP:554/stream"
+#   python3 scripts/run_demo.py --config config/site.rtsp.yaml \
+#     --detector onnx --loop --port 18083 --data /opt/Public_Security/data-rtsp
+
+site_id: rtsp-site-01
+config_version: site.rtsp-v1
+
+tokens:
+  admin: demo-admin-token
+  config: demo-config-token
+  duty: demo-duty-token
+  traffic: demo-traffic-token
+
+cameras:
+  - {camera_id: cam-f01, source: rtsp,
+     uri: rtsp://USER:PASSWORD@CAMERA_IP:554/Streaming/Channels/102,
+     width: 704, height: 576, fps: 10}
+  - {camera_id: cam-f02, source: rtsp,
+     uri: rtsp://USER:PASSWORD@CAMERA_IP:554/Streaming/Channels/101,
+     width: 704, height: 576, fps: 10}
+  - {camera_id: cam-f03, source: rtsp,
+     uri: rtsp://USER:PASSWORD@CAMERA_IP:554/Streaming/Channels/103,
+     width: 704, height: 576, fps: 10}
+  - {camera_id: cam-f04, source: rtsp,
+     uri: rtsp://USER:PASSWORD@CAMERA_IP:554/Streaming/Channels/104,
+     width: 704, height: 576, fps: 10}
+
+scenarios:
+  - scenario: F01
+    camera_id: cam-f01
+    rule_version: f01-rtsp-v1
+    zones:
+      # 按画面重新标定：先在 WebUI/截图上取点，再改这里
+      - {zone_id: 人员聚集区, kind: polygon, points: [[0.05, 0.30], [0.95, 0.30], [0.95, 0.95], [0.05, 0.95]], attrs: {label: 人员聚集区, category: watch}}
+    params: {warn_n: 8, warn_s: 2, esc_n: 12, esc_s: 2, rec_n: 3, rec_s: 2, cooldown_s: 1}
+  - scenario: F02
+    camera_id: cam-f02
+    rule_version: f02-rtsp-v1
+    zones:
+      - {zone_id: 东侧区域, kind: polygon, points: [[0.0, 0.2], [0.45, 0.2], [0.45, 0.8], [0.0, 0.8]], attrs: {label: A侧, category: side_a}}
+      - {zone_id: 护栏带, kind: band, points: [[0.45, 0.2], [0.55, 0.2], [0.55, 0.8], [0.45, 0.8]], attrs: {label: 护栏带, category: fence_band}}
+      - {zone_id: 西侧区域, kind: polygon, points: [[0.55, 0.2], [1.0, 0.2], [1.0, 0.8], [0.55, 0.8]], attrs: {label: B侧, category: side_b}}
+      - {zone_id: 合法开口, kind: polygon, points: [[0.4, 0.0], [0.6, 0.0], [0.6, 0.15], [0.4, 0.15]], attrs: {label: 开口, category: opening, opening: true}}
+    params: {dedupe_window_s: 5, occlusion_grace_s: 0.8, band_timeout_s: 15}
+  - scenario: F03
+    camera_id: cam-f03
+    rule_version: f03-rtsp-v1
+    zones:
+      - {zone_id: 候行区, kind: polygon, points: [[0.1, 0.6], [0.3, 0.6], [0.3, 0.9], [0.1, 0.9]], attrs: {label: 候行区, category: waiting}}
+      - {zone_id: 斑马线, kind: polygon, points: [[0.35, 0.4], [0.65, 0.4], [0.65, 0.7], [0.35, 0.7]], attrs: {label: 斑马线, category: zebra}}
+      - {zone_id: 机动车道, kind: polygon, points: [[0.30, 0.30], [0.95, 0.30], [0.95, 0.75], [0.30, 0.75]], attrs: {label: 机动车道, category: vehicle_lane}}
+      - {zone_id: 停止线, kind: line, points: [[0.3, 0.75], [0.7, 0.75]], attrs: {label: 停止线, category: stop_line}}
+    params: {junction_id: jct-demo, approach_id: ped, req_n: 1, req_s: 2, ttl_ms: 8000}
+  - scenario: F04
+    camera_id: cam-f04
+    rule_version: f04-rtsp-v1
+    zones:
+      - {zone_id: 东进口检测区, kind: polygon, points: [[0.2, 0.1], [0.8, 0.1], [0.8, 0.5], [0.2, 0.5]], attrs: {label: 东进口检测区, category: approach}}
+    params: {junction_id: jct-demo, approach_id: east, ttl_ms: 8000, confirm_s: 2, clear_s: 3}
+
+models:
+  detector:
+    backend: onnx
+    path: /var/lib/models/yolov8n.q.onnx
+    input_size: 640
+    threads: 8
+    conf: 0.25
+    iou: 0.45
+  pose:
+    path: /var/lib/models/rtmpose-t/end2end.onnx
+    threads: 8
+  vlm:
+    gguf: /var/lib/models/vlm/Qwen3VL/Qwen3VL-4B-Instruct-Q4_K_M.gguf
+    mmproj: /var/lib/models/vlm/Qwen3VL/mmproj-Qwen3VL-4B-Instruct-F16.gguf
+
+signal:
+  mode: "shadow"
+  junctions:
+    jct-demo:
+      approaches: [east]
+      phases:
+        P1: {approaches: [east], min_green: 4, max_green: 12}
+      yellow_s: 1.0
+      all_red_s: 0.5
+
+notify:
+  webhook_url: ""
+  timeout_s: 2

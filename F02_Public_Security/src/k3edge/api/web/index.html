@@ -1,0 +1,3471 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>公安视频智能分析系统 · F02 护栏翻越检测</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #f4f7f8; --panel: #ffffff; --line: #dbe3e7;
+    --text: #1f2933; --muted: #61707a; --accent: #17706a;
+    --ok: #187f52; --warn: #9a5b05; --bad: #b42318; --cyan: #0b6f80;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  [hidden] { display: none !important; }
+  body {
+    background: var(--bg); color: var(--text); min-height: 100vh;
+    font: 14px/1.55 "Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", sans-serif;
+    padding: 18px 22px 28px;
+  }
+  header {
+    display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+    padding-bottom: 14px; border-bottom: 1px solid var(--line);
+  }
+  .brand { font-size: 19px; font-weight: 700; letter-spacing: 0; }
+  .brand small { color: var(--muted); font-size: 12px; font-weight: 400; margin-left: 8px; }
+  .spacer { flex: 1; }
+  .meta { color: var(--muted); font-size: 12px; }
+  .meta b { color: var(--text); font-weight: 600; }
+  .token {
+    background: #ffffff; border: 1px solid var(--line); border-radius: 6px;
+    color: var(--text); padding: 6px 10px; width: 190px; font-size: 12px;
+  }
+  .token:focus { outline: 1px solid var(--accent); border-color: var(--accent); }
+  .token.duty { border-color: #6a5323; box-shadow: inset 3px 0 0 var(--warn); }
+  .token.admin, .token.config { border-color: #187f52; box-shadow: inset 3px 0 0 var(--ok); }
+  #clock { color: var(--cyan); font-variant-numeric: tabular-nums; }
+
+  .kpis {
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 12px; margin: 16px 0;
+  }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 14px 16px; min-height: 96px;
+  }
+  .card h3 { color: var(--muted); font-size: 12px; font-weight: 500; }
+  .card .val { font-size: 30px; font-weight: 700; margin-top: 6px; font-variant-numeric: tabular-nums; }
+  .card .val small { font-size: 13px; color: var(--muted); font-weight: 400; margin-left: 4px; }
+  .card .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
+  .v-ok { color: var(--ok); } .v-warn { color: var(--warn); } .v-bad { color: var(--bad); }
+  .v-accent { color: var(--accent); } .v-cyan { color: var(--cyan); }
+
+  .grid2 { display: grid; grid-template-columns: 3fr 2fr; gap: 12px; margin-bottom: 12px; }
+  .live-panel {
+    margin-bottom: 12px; border-color: #bfd4d1;
+    box-shadow: inset 0 2px 0 rgba(23, 112, 106, .25);
+  }
+  .scene-switch {
+    display: flex; align-items: stretch; gap: 6px; flex-wrap: wrap;
+    padding: 8px 12px; background: #f5f9fa; border-bottom: 1px solid var(--line);
+  }
+  .scene-tab {
+    min-width: 150px; border: 1px solid #cfdadf; border-radius: 6px;
+    background: #ffffff; color: var(--muted); padding: 7px 10px;
+    text-align: left; cursor: pointer;
+  }
+  .scene-tab b {
+    display: block; color: var(--text); font-size: 13px; font-weight: 600;
+  }
+  .scene-tab small {
+    display: block; margin-top: 1px; font: 11px Consolas, monospace;
+    color: var(--muted);
+  }
+  .scene-tab:hover { border-color: #a3b6bf; }
+  .scene-tab.active {
+    background: #e7f4f2; border-color: var(--accent);
+    box-shadow: inset 3px 0 0 var(--accent);
+  }
+  .scene-tab.active b { color: #9dc4ff; }
+  .live-frame {
+    position: relative; height: 480px;
+    display: flex; align-items: center; justify-content: center;
+    background: #e8edf0; overflow: hidden;
+  }
+  .live-panel .live-frame {
+    border-top: 1px solid #dbe4e8;
+    box-shadow: inset 0 0 0 1px rgba(23, 112, 106, .04);
+  }
+  .live-frame img {
+    display: none; width: 100%; height: 100%;
+    object-fit: contain; background: #e8edf0;
+  }
+  .zone-canvas {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    pointer-events: none; touch-action: none; z-index: 2;
+  }
+  .detection-canvas {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    pointer-events: none; z-index: 1;
+  }
+  .live-panel.editing .zone-canvas {
+    pointer-events: auto; cursor: crosshair;
+  }
+  .live-empty {
+    position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: center; color: var(--muted); font-size: 13px;
+  }
+  .video-hud {
+    position: absolute; bottom: 10px; left: 10px; z-index: 3;
+    display: flex; align-items: center; gap: 8px;
+    max-width: calc(100% - 20px); padding: 6px 9px;
+    border: 1px solid rgba(31, 41, 51, .22); border-radius: 5px;
+    background: rgba(255, 255, 255, .94); color: var(--text);
+    font-size: 12px; pointer-events: none;
+  }
+  .video-hud .live-dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--bad);
+    box-shadow: 0 0 0 3px rgba(229, 83, 75, .16);
+  }
+  .video-hud b { font-weight: 600; }
+  .video-hud small {
+    color: var(--muted); font: 11px Consolas, monospace;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+  .panel h2 {
+    font-size: 13px; font-weight: 600; color: var(--text);
+    padding: 11px 16px; border-bottom: 1px solid var(--line);
+    display: flex; justify-content: space-between; align-items: center;
+  }
+  .panel h2 span { color: var(--muted); font-size: 12px; font-weight: 400; }
+  .panel h2 .h2-title { color: var(--text); font-weight: 600; }
+  .h2-btn {
+    margin-left: 10px; border: 1px solid #c5d3d9; border-radius: 5px;
+    background: #f2f7f8; color: var(--text); padding: 3px 9px;
+    font-size: 12px; cursor: pointer;
+  }
+  .h2-btn.active { border-color: var(--warning, var(--warn)); color: var(--warn); }
+  .zone-toolbar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 9px 12px; background: #f5f9fa; border-bottom: 1px solid var(--line);
+  }
+  .zone-toolbar label {
+    display: flex; align-items: center; gap: 5px;
+    color: var(--muted); font-size: 12px;
+  }
+  .zone-toolbar select, .zone-toolbar input {
+    background: #ffffff; border: 1px solid var(--line); border-radius: 5px;
+    color: var(--text); padding: 5px 7px; font: inherit; font-size: 12px;
+  }
+  .zone-toolbar input { width: 120px; }
+  #source-uri { width: min(520px, 58vw); }
+  #source-path { width: min(420px, 46vw); }
+  .zone-toolbar button {
+    border: 1px solid #c5d3d9; border-radius: 5px; background: #f7fafb;
+    color: var(--text); padding: 5px 9px; font-size: 12px; cursor: pointer;
+  }
+  .zone-toolbar button.primary { background: #e5f3f1; border-color: #4a9a8e; color: #14544f; }
+  .zone-toolbar button.danger { color: #9d2a21; border-color: #e2a5a2; background: #fdf0ef; }
+  .zone-toolbar button:disabled { opacity: .45; cursor: not-allowed; }
+  .zone-status { margin-left: auto; color: var(--muted); font-size: 12px; }
+  .zone-status.ok { color: var(--ok); }
+  .zone-status.bad { color: var(--bad); }
+  .config-layout { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 14px; padding: 12px; }
+  .config-editor-label { font-size: 12px; color: var(--muted); }
+  #config-editor {
+    min-height: 240px; width: 100%; box-sizing: border-box; resize: vertical;
+    border: 1px solid #cfdadf; border-radius: 8px; background: #fbfcfd;
+    color: var(--text); padding: 10px;
+    font: 12px/1.55 Consolas, "Microsoft YaHei Mono", monospace;
+  }
+  .config-history {
+    border: 1px solid #cfdadf; border-radius: 8px; padding: 10px;
+    min-height: 240px; overflow: hidden;
+  }
+  .config-history-title { color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+  .config-versions { display: grid; gap: 8px; max-height: 220px; overflow: auto; }
+  .config-version {
+    border: 1px solid #cfdadf; border-radius: 6px; padding: 8px;
+    background: #ffffff; color: var(--text); font-size: 12px; text-align: left;
+    cursor: pointer;
+  }
+  .config-version.current { border-color: var(--accent); background: #e7f4f2; }
+  .config-version small { display: block; color: var(--muted); margin-top: 3px; }
+  #source-uri { width: min(520px, 58vw); }
+  .source-scene {
+    color: var(--text); font-size: 12px; font-weight: 600;
+    padding-right: 4px;
+  }
+  .body-pad { padding: 8px 16px 12px; }
+  .model-image-layout {
+    display: grid; grid-template-columns: minmax(280px, 360px) minmax(0, 1fr);
+    gap: 16px; padding: 12px;
+  }
+  .model-image-side {
+    border-right: 1px solid var(--line); padding-right: 16px;
+  }
+  .model-current {
+    display: grid; gap: 6px; margin-bottom: 12px; font-size: 12px;
+    color: var(--muted);
+  }
+  .model-current b { color: var(--text); font-family: Consolas, monospace; }
+  .model-row, .image-row {
+    display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+  }
+  .model-row select {
+    min-width: 220px; max-width: 100%; background: #ffffff;
+    border: 1px solid var(--line); border-radius: 5px; color: var(--text);
+    padding: 6px 8px;
+  }
+  .model-row button, .image-row button {
+    border: 1px solid #c5d3d9; border-radius: 5px; background: #f7fafb;
+    color: var(--text); padding: 6px 10px; font-size: 12px; cursor: pointer;
+  }
+  .model-row button.primary, .image-row button.primary {
+    background: #e5f3f1; border-color: #4a9a8e;
+  }
+  .model-row button:disabled, .image-row button:disabled {
+    opacity: .45; cursor: not-allowed;
+  }
+  .image-row input[type=file] {
+    min-width: 220px; color: var(--muted); font-size: 12px;
+  }
+  .image-detect-canvas {
+    width: 100%; max-height: 460px; margin-top: 10px;
+    object-fit: contain; background: #e8edf0;
+    border: 1px solid #cfdadf; border-radius: 6px;
+  }
+  #image-detect-results {
+    margin-top: 8px; color: var(--muted); font-size: 12px; line-height: 1.7;
+  }
+
+  .cam {
+    display: grid; grid-template-columns: 14px 1.2fr 1fr 1.8fr; gap: 10px;
+    align-items: center; padding: 9px 0; border-bottom: 1px dashed var(--line);
+    font-size: 13px;
+    cursor: pointer;
+  }
+  .cam:hover { background: #f6f9fa; }
+  .cam.selected {
+    background: #e7f4f2; box-shadow: inset 3px 0 0 var(--accent);
+    padding-left: 8px;
+  }
+  .cam:last-child { border-bottom: 0; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(53,194,107,.15); }
+  .dot.off { background: var(--bad); box-shadow: 0 0 0 3px rgba(229,83,75,.15); }
+  .dot.idle { background: var(--warn); }
+  .cam .cid { font-family: Consolas, monospace; color: var(--text); }
+  .cam .state { color: var(--muted); font-size: 12px; }
+  .cam .fps { color: var(--cyan); font-variant-numeric: tabular-nums; text-align: right; }
+
+  .sig-row { display: flex; justify-content: space-between; padding: 7px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
+  .sig-row:last-child { border-bottom: 0; }
+  .sig-row span { color: var(--muted); }
+  .sig-row b { font-weight: 600; }
+  .mode-badge {
+    display: inline-block; padding: 2px 10px; border-radius: 4px; font-size: 12px;
+    border: 1px solid currentColor;
+  }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  thead th {
+    text-align: left; color: var(--muted); font-weight: 500; font-size: 12px;
+    padding: 9px 12px; border-bottom: 1px solid var(--line); white-space: nowrap;
+  }
+  tbody td { padding: 9px 12px; border-bottom: 1px solid #e4ebee; white-space: nowrap; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: #f6f9fa; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 4px; font-size: 12px; }
+  .tag.new { color: #14544f; border: 1px solid #4a9a8e; }
+  .tag.escalated { color: #9d2a21; border: 1px solid #d98f8b; }
+  .tag.recovered { color: #187f52; border: 1px solid #7abf9b; }
+  .tag.closed { color: var(--muted); border: 1px solid #c5d3d9; }
+  .sev-warn { color: var(--warn); } .sev-critical { color: var(--bad); } .sev-info { color: var(--muted); }
+  .empty { color: var(--muted); text-align: center; padding: 22px 0; }
+  footer { color: var(--muted); font-size: 12px; margin-top: 12px; display: flex; justify-content: space-between; flex-wrap: wrap; gap: 6px; }
+  #err { color: var(--bad); font-size: 12px; }
+
+  @media (max-width: 1100px) {
+    .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .grid2 { grid-template-columns: 1fr; }
+    .model-image-layout { grid-template-columns: 1fr; }
+    .model-image-side { border-right: 0; border-bottom: 1px solid var(--line); padding: 0 0 12px; }
+  }
+  @media (max-width: 640px) {
+    body { padding: 12px; }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .card .val { font-size: 24px; }
+    .token { width: 140px; }
+    .live-frame { min-height: 220px; }
+    .zone-toolbar { align-items: stretch; }
+    .zone-toolbar label { flex: 1 1 130px; }
+  .config-layout { grid-template-columns: 1fr; }
+    .zone-toolbar select, .zone-toolbar input { width: 100%; }
+    .zone-status { width: 100%; margin-left: 0; }
+    .scene-tab { flex: 1 1 140px; min-width: 0; }
+    .video-hud { right: 10px; }
+    .video-hud small { max-width: 150px; }
+  }
+
+  /* Light operational theme: same hierarchy, readable in daylight. */
+  :root {
+    --bg: #f4f7f8;
+    --panel: #ffffff;
+    --panel-raised: #f8fafb;
+    --line: #dbe3e7;
+    --line-soft: #e8eef0;
+    --text: #1f2933;
+    --muted: #61707a;
+    --accent: #17706a;
+    --ok: #187f52;
+    --warn: #9a5b05;
+    --bad: #b42318;
+    --cyan: #0b6f80;
+  }
+  html { background: var(--bg); color-scheme: light; }
+  body {
+    background: linear-gradient(180deg, #eef2f4 0, #f4f7f8 320px);
+    padding: 0 24px 32px;
+  }
+  button, input, select, textarea { font: inherit; }
+  button { transition: border-color .15s ease, background .15s ease, color .15s ease; }
+  button:hover { border-color: #9fb2bb; }
+  button:focus-visible, input:focus-visible, select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid rgba(23, 112, 106, .38);
+    outline-offset: 1px;
+  }
+  header {
+    position: sticky; top: 0; z-index: 20;
+    display: grid; grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center; gap: 16px;
+    padding: 14px 0 13px; margin-bottom: 16px;
+    background: rgba(244, 247, 248, .96);
+    border-bottom: 1px solid #c8d6dc;
+    backdrop-filter: blur(12px);
+  }
+  .brand-wrap {
+    display: flex; align-items: center; min-width: 0;
+    padding-left: 13px; border-left: 3px solid var(--accent);
+  }
+  .brand {
+    display: flex; align-items: center; flex-wrap: wrap;
+    column-gap: 10px; row-gap: 4px;
+    font-size: 19px; font-weight: 700; line-height: 1.25;
+  }
+  .brand-scenario {
+    padding: 2px 8px; border: 1px solid #b9d5d0; border-radius: 4px;
+    background: #edf7f5; color: #14544f;
+    font-size: 11px; font-weight: 600; white-space: nowrap;
+  }
+  .brand small {
+    display: block; flex-basis: 100%; margin: 3px 0 0; color: var(--muted);
+    font-size: 11px; font-weight: 400;
+  }
+  .header-status {
+    display: flex; align-items: center; justify-content: flex-end;
+    gap: 8px; flex-wrap: wrap; min-width: 0;
+  }
+  .header-info {
+    display: inline-flex; align-items: center; gap: 7px;
+    min-height: 32px; padding: 5px 10px;
+    border: 1px solid #d5e0e4; border-radius: 6px;
+    background: rgba(255, 255, 255, .9); color: var(--muted);
+    font-size: 11px; white-space: nowrap;
+  }
+  .header-info b { color: #22313b; font-size: 12px; font-weight: 600; }
+  .header-info .sep { width: 1px; height: 13px; background: #dbe4e8; }
+  .token-wrap {
+    display: inline-flex; align-items: center; gap: 6px;
+    min-height: 32px; padding: 0 8px;
+    border: 1px solid #cdd9df; border-radius: 6px; background: #fff;
+  }
+  .token-wrap > span { color: var(--muted); font-size: 11px; white-space: nowrap; }
+  #clock { color: var(--cyan); }
+  .token {
+    width: 142px; height: 30px; padding: 3px 0;
+    border: 0; border-radius: 0; background: transparent;
+    box-shadow: none !important;
+  }
+  .token:focus { outline: none; }
+  .token-wrap:focus-within {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px rgba(23, 112, 106, .12);
+  }
+
+  .kpis { gap: 10px; margin: 0 0 14px; }
+  .card {
+    position: relative; overflow: hidden; min-height: 94px;
+    padding: 14px 15px 13px; border-radius: 8px;
+    border-color: #d7e0e4; background: var(--panel);
+    min-width: 0; box-shadow: 0 6px 18px rgba(31, 41, 51, .06);
+  }
+  .card::before {
+    content: ""; position: absolute; top: 0; left: 0;
+    width: 42px; height: 2px; background: #9fb2bb;
+  }
+  .card:nth-child(1)::before { background: var(--ok); }
+  .card:nth-child(2)::before { background: var(--warn); }
+  .card:nth-child(3)::before { background: var(--cyan); }
+  .card:nth-child(4)::before { background: #b58be8; }
+  .card:nth-child(5)::before { background: var(--accent); }
+  .card h3 { color: var(--muted); font-size: 11px; }
+  .card .val { margin-top: 8px; font-size: 28px; line-height: 1.05; }
+  .card .sub { margin-top: 5px; color: var(--muted); }
+
+  .panel {
+    border-radius: 8px; border-color: #d7e0e4; background: var(--panel);
+    box-shadow: 0 6px 18px rgba(31, 41, 51, .05);
+  }
+  .panel h2 {
+    min-height: 47px; gap: 8px; flex-wrap: wrap;
+    padding: 10px 14px; border-bottom-color: #dbe4e8;
+    background: rgba(255, 255, 255, .98);
+  }
+  .panel h2 .h2-title {
+    display: flex; align-items: center; flex-wrap: wrap; gap: 4px;
+    font-size: 14px;
+  }
+  #preview-meta {
+    margin-left: auto; padding: 4px 8px;
+    border: 1px solid #cfdadf; border-radius: 5px;
+    background: #f6f9fa; color: #54636d;
+    font: 11px Consolas, "Microsoft YaHei", monospace;
+  }
+  .h2-btn {
+    margin-left: 4px; padding: 5px 9px; border-radius: 5px;
+    border-color: #c5d3d9; background: #f2f7f8; color: #3c4a54;
+    font-size: 11px;
+  }
+  .h2-btn.active {
+    border-color: #df9d47; background: rgba(255, 193, 84, .16);
+    color: #8b4d02;
+  }
+  .grid2 { gap: 12px; margin-bottom: 12px; }
+  .body-pad { padding: 6px 14px 10px; }
+
+  .live-panel {
+    margin-bottom: 12px; overflow: hidden;
+    border-color: #bfd4d1; box-shadow: 0 12px 32px rgba(31, 41, 51, .08);
+  }
+  .live-panel > h2 {
+    border-bottom-color: #bfd4d1;
+    box-shadow: inset 0 2px 0 var(--accent);
+  }
+  .scene-switch {
+    gap: 7px; padding: 9px 12px;
+    background: #f5f9fa; border-bottom-color: #dbe4e8;
+  }
+  .scene-tab {
+    position: relative; min-width: 154px; padding: 8px 11px 8px 14px;
+    border-color: #cfdadf; border-radius: 6px; background: #ffffff;
+    transition: background .15s ease, border-color .15s ease;
+  }
+  .scene-tab::before {
+    content: ""; position: absolute; top: 7px; bottom: 7px; left: 0;
+    width: 3px; border-radius: 0 2px 2px 0; background: transparent;
+  }
+  .scene-tab b { font-size: 12px; }
+  .scene-tab small { color: #67767f; }
+  .scene-tab:hover { border-color: #a3b6bf; background: #f7fafb; }
+  .scene-tab.active {
+    border-color: #6fa39c; background: #e7f4f2;
+    box-shadow: none;
+  }
+  .scene-tab.active::before { background: var(--accent); }
+  .scene-tab.active b { color: #14544f; }
+
+  .live-frame {
+    height: clamp(420px, 58vh, 640px);
+    background: #e8edf0;
+  }
+  .live-panel .live-frame {
+    border-top-color: #dbe4e8;
+    box-shadow: inset 0 0 0 1px rgba(23, 112, 106, .04);
+  }
+  .live-frame img { background: #e8edf0; }
+  .live-empty { color: var(--muted); }
+  .video-hud {
+    bottom: 12px; left: 12px; gap: 9px; padding: 7px 10px;
+    border-color: rgba(31, 41, 51, .22); border-radius: 6px;
+    background: rgba(255, 255, 255, .94);
+    backdrop-filter: blur(8px);
+  }
+  .video-hud .live-dot {
+    background: var(--ok);
+    box-shadow: 0 0 0 3px rgba(24, 127, 82, .12);
+  }
+  .video-hud small { color: #5a6b75; }
+
+  .zone-toolbar {
+    gap: 10px; padding: 10px 12px;
+    background: #f5f9fa; border-bottom-color: #dbe4e8;
+  }
+  .zone-toolbar label { color: var(--muted); }
+  .zone-toolbar select, .zone-toolbar input,
+  .model-row select {
+    min-height: 30px; border-color: #c5d3d9;
+    background: #ffffff; color: var(--text);
+  }
+  .zone-toolbar button, .model-row button, .image-row button {
+    min-height: 30px; border-color: #c5d3d9;
+    background: #f7fafb; color: #3c4a54;
+  }
+  .zone-toolbar button.primary, .model-row button.primary,
+  .image-row button.primary {
+    border-color: #4a9a8e; background: #e5f3f1; color: #14544f;
+  }
+  .zone-toolbar button.danger {
+    border-color: #e2a5a2; background: #fdf0ef; color: #9d2a21;
+  }
+  .zone-status { color: var(--muted); }
+
+  #model-image-panel, #config-panel { margin-bottom: 12px; }
+  .config-layout {
+    grid-template-columns: minmax(0, 1fr) 300px;
+    gap: 12px; padding: 14px;
+  }
+  #config-editor {
+    min-height: 280px; border-color: #cfdadf; border-radius: 6px;
+    background: #fbfcfd; color: var(--text);
+  }
+  .config-history {
+    min-height: 280px; border-color: #cfdadf; border-radius: 6px;
+    background: #f8fafb;
+  }
+  .config-version {
+    border-color: #cfdadf; border-radius: 5px; background: #ffffff;
+  }
+  .config-version.current {
+    border-color: #4a9a8e; background: #e7f4f2;
+  }
+
+  .model-image-layout { gap: 18px; padding: 14px; }
+  .model-image-side { border-right-color: #dbe4e8; }
+  .model-current {
+    padding: 10px 11px; border: 1px solid #dbe4e8;
+    border-radius: 6px; background: #f8fafb;
+  }
+  .image-detect-canvas { border-color: #cfdadf; border-radius: 6px; }
+
+  .cam {
+    grid-template-columns: 12px minmax(105px, 1.2fr) minmax(130px, 1.8fr) auto;
+    gap: 9px; padding: 10px 6px; border-bottom-style: solid;
+    border-bottom-color: #e4ebee;
+  }
+  .cam:hover { background: #f6f9fa; }
+  .cam.selected {
+    background: #e7f4f2; box-shadow: inset 3px 0 0 var(--accent);
+    padding-left: 9px;
+  }
+  .dot { width: 8px; height: 8px; }
+  .dot.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(24, 127, 82, .10); }
+  .cam .cid { color: #22313b; }
+  .cam .state { color: var(--muted); }
+  .cam .fps { color: var(--cyan); font-size: 12px; }
+  .sig-row {
+    padding: 9px 2px; border-bottom-style: solid;
+    border-bottom-color: #e4ebee;
+  }
+  .sig-row span { color: var(--muted); }
+
+  table { background: #ffffff; }
+  thead th {
+    padding: 10px 13px; background: #f8fafb;
+    border-bottom-color: #dbe4e8; color: var(--muted);
+  }
+  tbody td {
+    padding: 10px 13px; border-bottom-color: #e4ebee;
+    color: #3c4a54;
+  }
+  tbody tr:hover td { background: #f6f9fa; }
+  .tag { border-radius: 4px; }
+  .tag.new { color: #14544f; border-color: #4a9a8e; }
+  .tag.escalated { color: #9d2a21; border-color: #d98f8b; }
+  .tag.recovered { color: #187f52; border-color: #7abf9b; }
+  .empty { color: var(--muted); }
+  .events-toolbar {
+    display: flex; align-items: center; justify-content: flex-end;
+    gap: 7px; flex-wrap: wrap;
+  }
+  .event-filterbar {
+    display: flex; align-items: flex-end; gap: 8px; flex-wrap: wrap;
+    padding: 10px 13px; background: #f8fafb; border-bottom: 1px solid #e4ebee;
+  }
+  .event-filterbar label {
+    display: flex; flex-direction: column; gap: 4px; min-width: 118px;
+    color: var(--muted); font-size: 11px;
+  }
+  .event-filterbar input, .event-filterbar select {
+    min-width: 120px; min-height: 31px; padding: 4px 7px;
+    border: 1px solid #c5d3d9; border-radius: 5px;
+    background: #ffffff; color: var(--text); font-size: 12px;
+  }
+  .event-filterbar input[type="datetime-local"] { min-width: 190px; }
+  .event-filterbar .event-filter-button {
+    min-height: 31px; padding: 5px 11px; border: 1px solid #c5d3d9;
+    border-radius: 5px; background: #ffffff; color: var(--text);
+    cursor: pointer; font-size: 12px;
+  }
+  .event-filterbar .event-filter-button.primary {
+    border-color: #4a9a8e; background: #e5f3f1; color: #14544f;
+  }
+  .event-page-info { min-width: 82px; text-align: center; font-size: 11px; }
+  .event-review {
+    display: inline-block; margin: 0 0 3px 4px; padding: 1px 6px;
+    border: 1px solid #e0a13b; border-radius: 4px;
+    background: #fff7e6; color: #8b4d02; font-size: 11px;
+  }
+  .event-submeta { display: block; color: var(--muted); font-size: 11px; }
+  .event-actions { display: flex; gap: 5px; flex-wrap: wrap; }
+  .event-action {
+    min-height: 26px; padding: 3px 7px; border: 1px solid #c5d3d9;
+    border-radius: 4px; background: #f7fafb; color: #3c4a54;
+    font-size: 11px; cursor: pointer;
+  }
+  .event-action.primary { border-color: #4a9a8e; background: #e5f3f1; color: #14544f; }
+  .event-action.danger { border-color: #e2a5a2; background: #fdf0ef; color: #9d2a21; }
+  .event-action:disabled { opacity: .5; cursor: wait; }
+  #event-status { min-height: 20px; padding: 4px 13px; color: var(--muted); font-size: 12px; }
+  #event-status.ok { color: var(--ok); }
+  #event-status.bad { color: var(--bad); }
+  .evidence-backdrop {
+    position: fixed; inset: 0; z-index: 100; display: grid; place-items: center;
+    padding: 18px; background: rgba(15, 25, 32, .72);
+  }
+  .evidence-modal {
+    width: min(100%, 980px); max-height: 92vh; overflow: auto;
+    padding: 12px; border: 1px solid #d7e0e4; border-radius: 9px;
+    background: #ffffff; box-shadow: 0 18px 60px rgba(0, 0, 0, .28);
+  }
+  .evidence-modal-head {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; margin-bottom: 10px;
+  }
+  .evidence-modal-head button {
+    padding: 5px 10px; border: 1px solid #c5d3d9; border-radius: 5px;
+    background: #f7fafb; cursor: pointer;
+  }
+  #evidence-video, #evidence-image {
+    display: block; max-width: 100%; max-height: 78vh; margin: auto;
+    background: #111820;
+  }
+  #evidence-video { width: 100%; }
+  footer {
+    margin-top: 14px; padding-top: 12px;
+    border-top: 1px solid #dbe4e8; color: var(--muted);
+  }
+
+  @media (max-width: 1100px) {
+    body { padding-inline: 16px; }
+    .brand-wrap { min-width: 240px; }
+    .meta { font-size: 11px; }
+    .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    .live-frame { height: clamp(380px, 54vh, 560px); }
+  }
+  @media (max-width: 760px) {
+    body { padding: 0 10px 24px; overflow-x: hidden; }
+    header {
+      position: static; grid-template-columns: 1fr; gap: 10px;
+      padding: 12px 0; margin-bottom: 12px;
+    }
+    header > * { min-width: 0; }
+    .brand-wrap { min-width: 0; width: 100%; padding-left: 11px; }
+    .brand { font-size: 17px; }
+    .header-status { justify-content: flex-start; }
+    .header-info { flex: 1 1 170px; }
+    .token-wrap { flex: 1 1 220px; }
+    .token { width: 100%; }
+    .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .card:last-child { grid-column: 1 / -1; }
+    .card { min-height: 86px; padding: 12px; }
+    .card .val { font-size: 23px; }
+    .panel h2 { align-items: flex-start; }
+    .events-toolbar { justify-content: flex-start; width: 100%; }
+    .event-filterbar label { flex: 1 1 140px; min-width: 0; }
+    .event-filterbar input, .event-filterbar select { width: 100%; min-width: 0; }
+    .event-actions { min-width: 150px; }
+    .panel h2 .h2-title { width: 100%; }
+    #preview-meta { width: 100%; margin-left: 0; white-space: normal; }
+    .scene-switch {
+      flex-wrap: nowrap; overflow-x: auto;
+      scrollbar-width: thin;
+    }
+    .scene-tab { flex: 0 0 138px; min-width: 138px; }
+    .live-frame { height: 320px; }
+    .zone-toolbar { align-items: stretch; gap: 8px; }
+    .zone-toolbar label { flex: 1 1 132px; }
+    .zone-toolbar select, .zone-toolbar input { width: 100%; }
+    #source-uri, #source-path { width: 100%; }
+    .zone-status { width: 100%; margin-left: 0; }
+    .config-layout, .model-image-layout { grid-template-columns: 1fr; }
+    .model-image-side {
+      border-right: 0; border-bottom: 1px solid var(--line);
+      padding: 0 0 12px;
+    }
+    .cam {
+      grid-template-columns: 12px minmax(0, 1fr) auto;
+      align-items: start;
+    }
+    .cam .state { grid-column: 2 / 4; }
+    .cam .fps { grid-column: 3; grid-row: 1; }
+    .video-hud { right: 10px; max-width: calc(100% - 20px); }
+    .video-hud small { max-width: 170px; }
+    footer { flex-direction: column; }
+  }
+  @media (max-width: 430px) {
+    .kpis { grid-template-columns: 1fr 1fr; }
+    .scene-tab { flex-basis: 128px; min-width: 128px; }
+    .live-frame { height: 270px; }
+    .h2-btn { padding: 5px 7px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand-wrap">
+    <div class="brand">
+      <span>公安视频智能分析系统</span>
+      <span class="brand-scenario">F02 护栏翻越检测</span>
+      <small>边缘值守台</small>
+    </div>
+  </div>
+  <div class="header-status">
+    <div class="header-info">
+      <span>点位</span><b id="site">-</b>
+      <i class="sep"></i>
+      <span>配置</span><b id="ver">-</b>
+    </div>
+    <div class="header-info">
+      <span>系统时间</span><b id="clock">--:--:--</b>
+    </div>
+    <label class="token-wrap">
+      <span>接口令牌</span>
+      <input id="token" class="token" title="接口令牌（本地演示默认已填）" aria-label="接口令牌">
+    </label>
+  </div>
+</header>
+
+<section class="kpis">
+  <div class="card"><h3>视频在线率</h3><div class="val v-ok" id="k-online">-%</div><div class="sub" id="s-online">-</div></div>
+  <div class="card"><h3>未处理事件</h3><div class="val v-warn" id="k-open">-</div><div class="sub">待值守处置</div></div>
+  <div class="card"><h3>磁盘使用率</h3><div class="val v-accent" id="k-disk">-%</div><div class="sub" id="s-disk">-</div></div>
+  <div class="card"><h3>信控模式</h3><div class="val v-cyan" id="k-mode">-</div><div class="sub" id="s-mode">-</div></div>
+  <div class="card"><h3>视频源帧率</h3><div class="val v-ok" id="k-fps">-</div><div class="sub">各路在线均值</div></div>
+</section>
+
+<section class="panel live-panel" id="live-panel">
+  <h2>
+    <span class="h2-title">实时视频<button id="source-toggle" class="h2-btn" type="button">视频接入</button><button id="detection-toggle" class="h2-btn active" type="button">检测框</button><button id="zone-toggle" class="h2-btn" type="button">区域标定</button><button id="threshold-toggle" class="h2-btn" type="button" hidden>告警阈值</button><button id="model-image-toggle" class="h2-btn" type="button">模型与图片</button><button id="config-toggle" class="h2-btn" type="button" hidden>系统配置</button></span>
+    <span id="preview-meta">等待画面</span>
+  </h2>
+  <div class="scene-switch" id="scene-switch"></div>
+  <div class="zone-toolbar source-toolbar" id="source-toolbar" hidden>
+    <span class="source-scene" id="source-scene">-</span>
+    <label>类型<select id="source-type">
+      <option value="rtsp">RTSP</option>
+      <option value="file">离线视频</option>
+    </select></label>
+    <label>RTSP<input id="source-uri" aria-label="RTSP 地址" autocomplete="off"></label>
+    <label>离线视频<input id="source-file" type="file" accept="video/*" aria-label="离线视频文件"></label>
+    <label>板端路径<input id="source-path" aria-label="板端离线视频路径" autocomplete="off" readonly></label>
+    <button id="source-upload-test" class="h2-btn" type="button">上传并测试</button>
+    <label>宽<input id="source-width" type="number" min="1" max="4096" value="704"></label>
+    <label>高<input id="source-height" type="number" min="1" max="4096" value="576"></label>
+    <label>FPS<input id="source-fps" type="number" min="1" max="30" value="10"></label>
+    <button id="source-save" class="primary" type="button">连接</button>
+    <button id="source-disconnect" class="danger" type="button">断开连接</button>
+    <span id="source-status" class="zone-status"></span>
+  </div>
+  <div class="zone-toolbar" id="zone-toolbar" hidden>
+    <label>点位<select id="zone-camera" aria-label="标定点位"></select></label>
+    <label>场景<select id="zone-scenario" aria-label="标定场景"></select></label>
+    <label>区域<select id="zone-select" aria-label="标定区域"></select></label>
+    <label>标识<input id="zone-id" aria-label="区域技术标识" maxlength="32"></label>
+    <label>名称<input id="zone-name" aria-label="区域中文名称" maxlength="32"></label>
+    <label>类别<select id="zone-category" aria-label="区域类别"></select></label>
+    <label id="zone-segment-label" hidden>护栏段<input id="zone-segment" aria-label="F02 护栏段标识" maxlength="32" placeholder="单段可留空"></label>
+    <label>重叠组<input id="zone-overlap" aria-label="画面重叠组" maxlength="32"></label>
+    <label>类型<select id="zone-kind" aria-label="区域类型">
+      <option value="polygon">多边形</option>
+      <option value="rect">矩形</option>
+      <option value="band">带状</option>
+      <option value="line">方向线</option>
+    </select></label>
+    <button id="zone-add" type="button">新增</button>
+    <button id="zone-redraw" type="button">重画</button>
+    <button id="zone-undo" type="button">撤点</button>
+    <button id="zone-delete" class="danger" type="button">删除</button>
+    <button id="zone-save" class="primary" type="button">保存</button>
+    <span id="zone-status" class="zone-status"></span>
+  </div>
+  <div class="zone-toolbar" id="threshold-toolbar" hidden>
+    <label>点位<select id="threshold-camera" aria-label="阈值点位"></select></label>
+    <label>监测区预警人数<input id="threshold-warn" type="number" min="1" max="10000" step="1"></label>
+    <label>监测区升级人数<input id="threshold-escalate" type="number" min="1" max="10000" step="1"></label>
+    <label>监测区恢复人数<input id="threshold-recover" type="number" min="0" max="10000" step="1"></label>
+    <label>监测区预警秒数<input id="threshold-warn-s" type="number" min="0" max="86400" step="0.1"></label>
+    <label>监测区升级秒数<input id="threshold-escalate-s" type="number" min="0" max="86400" step="0.1"></label>
+    <label>监测区恢复秒数<input id="threshold-recover-s" type="number" min="0" max="86400" step="0.1"></label>
+    <label>排队区预警人数<input id="threshold-queue-warn" type="number" min="1" max="10000" step="1"></label>
+    <label>排队区升级人数<input id="threshold-queue-escalate" type="number" min="1" max="10000" step="1"></label>
+    <label>排队区恢复人数<input id="threshold-queue-recover" type="number" min="0" max="10000" step="1"></label>
+    <label>排队区预警秒数<input id="threshold-queue-warn-s" type="number" min="0" max="86400" step="0.1"></label>
+    <label>排队区升级秒数<input id="threshold-queue-escalate-s" type="number" min="0" max="86400" step="0.1"></label>
+    <label>排队区恢复秒数<input id="threshold-queue-recover-s" type="number" min="0" max="86400" step="0.1"></label>
+    <button id="threshold-load" type="button">读取</button>
+    <button id="threshold-save" class="primary" type="button">保存阈值</button>
+    <span id="threshold-status" class="zone-status"></span>
+  </div>
+  <div class="live-frame" id="live-frame">
+    <div class="video-hud" id="video-hud">
+      <span class="live-dot"></span>
+      <b id="video-scene">等待视频</b>
+      <small id="video-source">-</small>
+    </div>
+    <img id="preview" alt="实时画面">
+    <div class="live-empty" id="preview-empty">等待视频画面</div>
+    <canvas id="detection-canvas" class="detection-canvas" aria-label="检测结果画布"></canvas>
+    <canvas id="zone-canvas" class="zone-canvas" aria-label="区域绘制画布"></canvas>
+  </div>
+</section>
+
+<section class="panel" id="model-image-panel" hidden>
+  <h2>模型与图片检测<span>切换当前检测模型，并使用上传图片验证检测效果</span></h2>
+  <div class="model-image-layout">
+    <div class="model-image-side">
+      <div class="model-current">
+        <span>当前模型 <b id="model-current-name">-</b></span>
+        <span>执行后端 <b id="model-current-provider">-</b></span>
+        <span>模型版本 <b id="model-current-version">-</b></span>
+      </div>
+      <div class="model-row">
+        <select id="model-select" aria-label="选择检测模型"></select>
+        <button id="model-apply" class="primary" type="button">切换模型</button>
+      </div>
+      <div id="model-status" class="zone-status"></div>
+    </div>
+    <div>
+      <div class="image-row">
+        <input id="image-detect-file" type="file" accept="image/jpeg,image/png,image/webp,image/bmp">
+        <button id="image-detect-run" class="primary" type="button">上传并检测</button>
+        <span id="image-detect-status" class="zone-status"></span>
+      </div>
+      <canvas id="image-detect-canvas" class="image-detect-canvas"></canvas>
+      <div id="image-detect-results">尚未上传图片</div>
+    </div>
+  </div>
+</section>
+
+<section class="panel" id="config-panel" hidden>
+  <h2>配置管理<span>草稿校验后发布，当前版本支持回滚</span></h2>
+  <div class="zone-toolbar">
+    <button id="config-load" type="button">读取当前配置</button>
+    <button id="config-save-draft" type="button">校验并保存草稿</button>
+    <button id="config-publish" class="primary" type="button">发布</button>
+    <button id="config-rollback" class="danger" type="button">回滚选中版本</button>
+    <span id="config-status" class="zone-status"></span>
+  </div>
+  <div class="config-layout">
+    <label class="config-editor-label" for="config-editor">配置内容</label>
+    <textarea id="config-editor" spellcheck="false" aria-label="配置内容"></textarea>
+    <div class="config-history">
+      <div class="config-history-title">生效历史</div>
+      <div id="config-versions" class="config-versions">暂无发布记录</div>
+    </div>
+  </div>
+</section>
+
+<section class="grid2">
+  <div class="panel">
+    <h2>算法与视频状态<span>逐路检测源状态</span></h2>
+    <div class="body-pad" id="cams"></div>
+  </div>
+  <div class="panel">
+    <h2>信控运行状态<span id="sig-ts">-</span></h2>
+    <div class="body-pad" id="sig"></div>
+  </div>
+</section>
+
+<section class="panel">
+  <h2><span class="h2-title">事件处置</span><span class="events-toolbar">
+    <button id="event-scope-toggle" class="h2-btn active" type="button">仅活动事件</button>
+    <button id="event-page-prev" class="h2-btn" type="button" aria-label="上一页事件">上一页</button>
+    <span id="event-page-info" class="event-page-info">-</span>
+    <button id="event-page-next" class="h2-btn" type="button" aria-label="下一页事件">下一页</button>
+    <span id="err"></span>
+  </span></h2>
+  <form id="event-search-form" class="event-filterbar" role="search">
+    <label>点位
+      <input id="event-point-filter" type="text" autocomplete="off" placeholder="点位/站点 ID">
+    </label>
+    <label>场景
+      <select id="event-scenario-filter">
+        <option value="">全部场景</option>
+        <option value="F01">人员聚集</option>
+        <option value="F02">翻越护栏</option>
+        <option value="F03">护学让行</option>
+        <option value="F04">信控需求</option>
+        <option value="DEVICE">设备异常</option>
+      </select>
+    </label>
+    <label>开始时间
+      <input id="event-since-filter" type="datetime-local">
+    </label>
+    <label>结束时间
+      <input id="event-until-filter" type="datetime-local">
+    </label>
+    <label>阶段
+      <select id="event-stage-filter">
+        <option value="">全部阶段</option>
+        <option value="new">新建</option>
+        <option value="escalated">已升级</option>
+        <option value="recovered">已恢复</option>
+        <option value="closed">已结案</option>
+      </select>
+    </label>
+    <label>处置状态
+      <select id="event-ack-filter" aria-label="按处置状态筛选">
+        <option value="">全部处置状态</option>
+        <option value="pending">待处置</option>
+        <option value="acknowledged">已处置</option>
+      </select>
+    </label>
+    <button class="event-filter-button primary" type="submit">查询</button>
+    <button id="event-reset" class="event-filter-button" type="button">重置</button>
+  </form>
+  <div id="event-status" role="status" aria-live="polite"></div>
+  <div style="overflow-x:auto">
+    <table>
+      <thead><tr><th>时间</th><th>场景</th><th>点位</th><th>级别</th><th>阶段</th><th>事件信息</th><th>处置状态</th><th>操作</th></tr></thead>
+      <tbody id="rows"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+    </table>
+  </div>
+</section>
+
+<div id="evidence-viewer" class="evidence-backdrop" hidden>
+  <div class="evidence-modal" role="dialog" aria-modal="true" aria-labelledby="evidence-title">
+    <div class="evidence-modal-head">
+      <strong id="evidence-title">事件证据</strong>
+      <button id="evidence-close" type="button">关闭</button>
+    </div>
+    <video id="evidence-video" controls playsinline hidden></video>
+    <img id="evidence-image" alt="事件快照" hidden>
+  </div>
+</div>
+
+<footer>
+  <div>数据来源：本机视频分析服务（离线运行，不依赖公网）</div>
+  <div id="updated">尚未刷新</div>
+</footer>
+
+<script>
+(function () {
+  "use strict";
+  var $ = function (id) { return document.getElementById(id); };
+  var SCENE = { F01: "人员聚集", F02: "翻越护栏", F03: "护学让行", F04: "信控需求" };
+  var STAGE = { new: "新建", escalated: "升级", recovered: "恢复", closed: "结案" };
+  var SEV = { info: "提示", warn: "警告", critical: "严重" };
+  var SRC = {
+    ok: "在线", exhausted: "回放结束", offline: "离线",
+    reconnecting: "重连中", disconnected: "已断开"
+  };
+  var SUB = { green: "绿灯", yellow: "黄灯", red: "红灯", all_red: "全红" };
+  var tokenInput = $("token");
+  var previewImg = $("preview");
+  var previewEmpty = $("preview-empty");
+  var previewMeta = $("preview-meta");
+  var previewCamera = "";
+  var selectedCamera = localStorage.getItem("k3.camera") || "";
+  var previewStreaming = false;
+  var sourceDisconnectedView = false;
+  var previewRetryTimer = null;
+  var previewLastRecoveryAt = 0;
+  var detectionEnabled = localStorage.getItem("k3.detections") !== "0";
+  var detectionData = null;
+  var detectionLoading = false;
+  var sceneSwitch = $("scene-switch");
+  var videoScene = $("video-scene");
+  var videoSource = $("video-source");
+  var videoDot = document.querySelector("#video-hud .live-dot");
+  var scenarioByCamera = {};
+  var livePanel = $("live-panel");
+  var liveFrame = $("live-frame");
+  var detectionCanvas = $("detection-canvas");
+  var detectionToggle = $("detection-toggle");
+  var zoneCanvas = $("zone-canvas");
+  var zoneToolbar = $("zone-toolbar");
+  var zoneToggle = $("zone-toggle");
+  var thresholdToolbar = $("threshold-toolbar");
+  var thresholdToggle = $("threshold-toggle");
+  var thresholdCamera = $("threshold-camera");
+  var thresholdLoad = $("threshold-load");
+  var thresholdSave = $("threshold-save");
+  var thresholdStatus = $("threshold-status");
+  var thresholdInputs = {
+    warn_n: $("threshold-warn"),
+    esc_n: $("threshold-escalate"),
+    rec_n: $("threshold-recover"),
+    warn_s: $("threshold-warn-s"),
+    esc_s: $("threshold-escalate-s"),
+    rec_s: $("threshold-recover-s"),
+    queue_warn_n: $("threshold-queue-warn"),
+    queue_esc_n: $("threshold-queue-escalate"),
+    queue_rec_n: $("threshold-queue-recover"),
+    queue_warn_s: $("threshold-queue-warn-s"),
+    queue_esc_s: $("threshold-queue-escalate-s"),
+    queue_rec_s: $("threshold-queue-recover-s")
+  };
+  var thresholdEditorActive = false;
+  var sourceToggle = $("source-toggle");
+  var modelImageToggle = $("model-image-toggle");
+  var modelImagePanel = $("model-image-panel");
+  var configToggle = $("config-toggle");
+  var configPanel = $("config-panel");
+  var eventScopeToggle = $("event-scope-toggle");
+  var eventAckFilter = $("event-ack-filter");
+  var eventPointFilter = $("event-point-filter");
+  var eventScenarioFilter = $("event-scenario-filter");
+  var eventSinceFilter = $("event-since-filter");
+  var eventUntilFilter = $("event-until-filter");
+  var eventStageFilter = $("event-stage-filter");
+  var eventSearchForm = $("event-search-form");
+  var eventReset = $("event-reset");
+  var eventStatus = $("event-status");
+  var eventRows = $("rows");
+  var eventPagePrev = $("event-page-prev");
+  var eventPageNext = $("event-page-next");
+  var eventPageInfo = $("event-page-info");
+  var eventPage = 1;
+  var eventPageSize = 20;
+  var appliedEventFilters = {
+    pointId: "", scenario: "", since: "", until: "", stage: "", dispositionStatus: ""
+  };
+  var evidenceViewer = $("evidence-viewer");
+  var evidenceVideo = $("evidence-video");
+  var evidenceImage = $("evidence-image");
+  var evidenceTitle = $("evidence-title");
+  var evidenceObjectUrl = "";
+  var eventScopeActive = true;
+  var modelCurrentName = $("model-current-name");
+  var modelCurrentProvider = $("model-current-provider");
+  var modelCurrentVersion = $("model-current-version");
+  var modelSelect = $("model-select");
+  var modelApply = $("model-apply");
+  var modelStatus = $("model-status");
+  var imageDetectFile = $("image-detect-file");
+  var imageDetectRun = $("image-detect-run");
+  var imageDetectStatus = $("image-detect-status");
+  var imageDetectCanvas = $("image-detect-canvas");
+  var imageDetectResults = $("image-detect-results");
+  var modelData = null;
+  var imageDetectUrl = "";
+  var sourceToolbar = $("source-toolbar");
+  var sourceScene = $("source-scene");
+  var sourceType = $("source-type");
+  var sourceUri = $("source-uri");
+  var sourceFile = $("source-file");
+  var sourcePath = $("source-path");
+  var sourceUploadTest = $("source-upload-test");
+  var sourceWidth = $("source-width");
+  var sourceHeight = $("source-height");
+  var sourceFps = $("source-fps");
+  var sourceSave = $("source-save");
+  var sourceDisconnect = $("source-disconnect");
+  var sourceStatus = $("source-status");
+  var zoneCamera = $("zone-camera");
+  var zoneScenario = $("zone-scenario");
+  var zoneSelect = $("zone-select");
+  var zoneIdInput = $("zone-id");
+  var zoneNameInput = $("zone-name");
+  var zoneOverlapInput = $("zone-overlap");
+  var zoneCategory = $("zone-category");
+  var zoneSegmentInput = $("zone-segment");
+  var zoneSegmentLabel = $("zone-segment-label");
+  var zoneKind = $("zone-kind");
+  var zoneAdd = $("zone-add");
+  var zoneRedraw = $("zone-redraw");
+  var zoneUndo = $("zone-undo");
+  var zoneDelete = $("zone-delete");
+  var zoneSave = $("zone-save");
+  var zoneStatus = $("zone-status");
+  var configEditor = $("config-editor");
+  var configVersions = $("config-versions");
+  var configStatus = $("config-status");
+  var zoneEditorActive = false;
+  var sourceEditorActive = false;
+  var sourceMetaLoading = false;
+  var sourceMetaLastLoad = 0;
+  var cameraInfo = [];
+  var zoneDoc = null;
+  var zoneScenarioIndex = -1;
+  var zoneIndex = -1;
+  var zoneFrameW = 0;
+  var zoneFrameH = 0;
+  var zoneDrag = null;
+  var zoneColors = {
+    side_a: "#35c26b", fence_band: "#f0a63c", side_b: "#e5534b",
+    opening: "#8b6bd6", occlusion: "#8b6bd6",
+    watch: "#35c26b", "watch-1": "#35c26b", queue: "#3f8cff",
+    exclude: "#e5534b", "excl-stage": "#e5534b",
+    waiting: "#35c26b", zebra: "#f0a63c", vehicle_lane: "#3f8cff",
+    stop_line: "#37c2d6", conflict: "#e5534b",
+    approach: "#3f8cff", "approach-east": "#3f8cff"
+  };
+  var zoneCategories = {
+    F01: [
+      ["watch", "监测区（可多个）"],
+      ["queue", "常态排队区（可多个）"],
+      ["exclude", "排除区（可多个）"]
+    ],
+    F02: [
+      ["side_a", "A 侧区域（可多个）"],
+      ["fence_band", "护栏窄带（可多个）"],
+      ["side_b", "B 侧区域（可多个）"],
+      ["opening", "合法开口（可多个）"],
+      ["occlusion", "遮挡区（可多个）"]
+    ],
+    F03: [
+      ["waiting", "候行区"],
+      ["zebra", "斑马线"],
+      ["vehicle_lane", "车道观察区"],
+      ["stop_line", "停止线"],
+      ["conflict", "冲突区"]
+    ],
+    F04: [["approach", "进口检测区（可多个）"]]
+  };
+  var multiZoneCategories = {
+    watch: true, queue: true, exclude: true, approach: true,
+    side_a: true, fence_band: true, side_b: true,
+    opening: true, occlusion: true
+  };
+  previewImg.addEventListener("load", function () {
+    previewImg.style.display = "block";
+    previewEmpty.style.display = "none";
+    previewStreaming = true;
+    drawDetectionCanvas();
+    drawZoneCanvas();
+    loadDetections();
+  });
+  previewImg.addEventListener("error", function () {
+    previewStreaming = false;
+    detectionData = null;
+    drawDetectionCanvas();
+    if (sourceDisconnectedView) {
+      previewImg.style.display = "none";
+      previewEmpty.textContent = "视频源已断开";
+      previewEmpty.style.display = "flex";
+      return;
+    }
+    previewEmpty.style.display = "flex";
+    previewMeta.textContent = "画面暂不可用，正在重连";
+    clearTimeout(previewRetryTimer);
+    previewRetryTimer = setTimeout(function () {
+      startPreview(true);
+    }, 1200);
+  });
+  var token = localStorage.getItem("k3.token") || "demo-duty-token";
+  tokenInput.value = token;
+  function syncTokenRole() {
+    tokenInput.classList.toggle("duty", token === "demo-duty-token");
+    tokenInput.classList.toggle("admin", token === "demo-admin-token");
+    tokenInput.classList.toggle("config", token === "demo-config-token");
+    tokenInput.title = "接口令牌（当前部署默认全部权限）";
+  }
+  syncTokenRole();
+  tokenInput.addEventListener("change", function () {
+    token = tokenInput.value.trim() || "demo-duty-token";
+    localStorage.setItem("k3.token", token);
+    syncTokenRole();
+    detectionData = null;
+    startPreview(true);
+    loadDetections();
+    refresh();
+    if (zoneEditorActive) loadZones();
+    if (sourceEditorActive) loadSource();
+    if (thresholdEditorActive) loadThresholds();
+  });
+
+  function setZoneStatus(text, kind) {
+    zoneStatus.textContent = text || "";
+    zoneStatus.className = "zone-status" + (kind ? " " + kind : "");
+  }
+  function sceneInfo(cameraId) {
+    var scenario = scenarioByCamera[cameraId] || "";
+    return {
+      scenario: scenario,
+      name: SCENE[scenario] || scenario || "视频源"
+    };
+  }
+
+  function updateSceneSelection() {
+    Array.prototype.forEach.call(
+      document.querySelectorAll(".scene-tab"), function (button) {
+        var active = button.getAttribute("data-camera") === selectedCamera;
+        button.classList.toggle("active", active);
+        button.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    Array.prototype.forEach.call(
+      document.querySelectorAll(".cam[data-camera]"), function (row) {
+        row.classList.toggle("selected",
+          row.getAttribute("data-camera") === selectedCamera);
+      });
+  }
+
+  function renderSceneSwitch() {
+    sceneSwitch.innerHTML = cameraInfo.map(function (camera) {
+      var info = sceneInfo(camera.camera_id);
+      return '<button class="scene-tab" type="button" data-camera="' +
+        esc(camera.camera_id) + '"><b>' + esc(info.name) +
+        '</b><small>' + esc(camera.camera_id + " · " + info.scenario) +
+        '</small></button>';
+    }).join("");
+    updateSceneSelection();
+  }
+
+  function selectCamera(cameraId, syncZones) {
+    if (!cameraId) return;
+    selectedCamera = cameraId;
+    previewCamera = cameraId;
+    detectionData = null;
+    localStorage.setItem("k3.camera", cameraId);
+    if (syncZones && zoneEditorActive && zoneCamera.value !== cameraId) {
+      zoneCamera.value = cameraId;
+      loadZones();
+    }
+    if (sourceEditorActive) loadSource();
+    updateSceneSelection();
+    previewStreaming = false;
+    startPreview(true);
+    loadDetections();
+    if (!modelImagePanel.hidden) loadModels();
+    if (thresholdEditorActive) {
+      thresholdCamera.value = cameraId;
+      loadThresholds();
+    }
+  }
+
+  sceneSwitch.addEventListener("click", function (event) {
+    var button = event.target.closest(".scene-tab");
+    if (!button) return;
+    selectCamera(button.getAttribute("data-camera"), true);
+  });
+  $("cams").addEventListener("click", function (event) {
+    var row = event.target.closest(".cam[data-camera]");
+    if (!row) return;
+    selectCamera(row.getAttribute("data-camera"), true);
+  });
+
+  function setSourceStatus(text, kind) {
+    sourceStatus.textContent = text || "";
+    sourceStatus.className = "zone-status" + (kind ? " " + kind : "");
+  }
+
+  function readApiJson(response, fallback) {
+    return response.text().then(function (text) {
+      try {
+        return JSON.parse(text);
+      } catch (error) {
+        throw new Error(fallback + "（HTTP " + response.status + "）");
+      }
+    });
+  }
+
+  function configMessage(text, kind) {
+    configStatus.textContent = text;
+    configStatus.className = "zone-status" + (kind ? " " + kind : "");
+  }
+
+  function requestHeaders() {
+    return { "X-Token": token, "Content-Type": "application/json" };
+  }
+
+  function parseConfig() {
+    return JSON.parse(configEditor.value);
+  }
+
+  function loadSource() {
+    if (!sourceEditorActive) return;
+    var cameraId = selectedCamera || previewCamera;
+    if (!cameraId) {
+      setSourceStatus("没有可用点位", "bad");
+      return;
+    }
+    setSourceStatus("加载中");
+    fetch("/api/sources?camera_id=" + encodeURIComponent(cameraId), {
+      headers: { "X-Token": token }
+    }).then(function (response) {
+      return readApiJson(response, "配置读取失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "加载失败");
+        }
+        return body.data;
+      });
+    }).then(function (data) {
+      var source = data.sources && data.sources[0];
+      if (!source) throw new Error("没有点位配置");
+      if (source.scenario) {
+        scenarioByCamera[source.camera_id] = source.scenario;
+      }
+      var info = sceneInfo(source.camera_id);
+      sourceScene.textContent = info.name + " · " + source.camera_id;
+      sourceType.value = source.source === "file" ? "file" : "rtsp";
+      sourceUri.value = source.source === "rtsp" ? source.uri : "";
+      sourcePath.value = source.source === "file" ? source.uri : "";
+      sourceWidth.value = source.width || 704;
+      sourceHeight.value = source.height || 576;
+      sourceFps.value = source.source === "file"
+        ? (source.fps || 4) : (source.fps || 10);
+      syncSourceEditor();
+      setSourceStatus(source.source === "rtsp" ? "已接入"
+        : source.source === "file" ? "已接入离线视频" : "已断开",
+        source.source === "none" ? "bad" : "ok");
+    }).catch(function (error) {
+      setSourceStatus(error.message || "加载失败", "bad");
+    });
+  }
+
+  function syncSourceEditor() {
+    var isRtsp = sourceType.value === "rtsp";
+    var isFile = sourceType.value === "file";
+    sourceUri.disabled = !isRtsp;
+    sourceFile.disabled = !isFile;
+    sourcePath.disabled = !isFile;
+    sourceUploadTest.disabled = !isFile;
+    sourceWidth.disabled = false;
+    sourceHeight.disabled = false;
+    sourceFps.disabled = false;
+    sourceSave.disabled = false;
+    sourceDisconnect.disabled = false;
+    if (isRtsp) sourcePath.placeholder = "由上传文件自动填入";
+    else if (isFile) sourceUri.placeholder = "离线视频模式";
+  }
+
+  function showSourceDisconnected() {
+    clearTimeout(previewRetryTimer);
+    previewStreaming = false;
+    sourceDisconnectedView = true;
+    previewImg.removeAttribute("src");
+    previewImg.style.display = "none";
+    previewEmpty.textContent = "视频源已断开";
+    previewEmpty.style.display = "flex";
+    detectionData = null;
+    drawDetectionCanvas();
+    previewMeta.textContent = "视频源已断开";
+  }
+
+  function disconnectSource() {
+    var cameraId = selectedCamera || previewCamera;
+    var scenario = sceneInfo(cameraId).scenario;
+    if (!cameraId || !scenario) {
+      setSourceStatus("无法识别点位场景，请重新打开视频接入", "bad");
+      return;
+    }
+    setSourceStatus("断开中");
+    sourceDisconnect.disabled = true;
+    fetch("/api/sources?camera_id=" + encodeURIComponent(cameraId) +
+      "&scenario=" + encodeURIComponent(scenario), {
+      method: "PUT",
+      headers: requestHeaders(),
+      body: JSON.stringify({
+        source: "none",
+        width: Number(sourceWidth.value) || 704,
+        height: Number(sourceHeight.value) || 576,
+        fps: Number(sourceFps.value) || 10
+      })
+    }).then(function (response) {
+      return readApiJson(response, "断开失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "断开失败");
+        }
+        return body.data;
+      });
+    }).then(function () {
+      showSourceDisconnected();
+      setSourceStatus("已断开", "bad");
+      loadSource();
+      refresh();
+    }).catch(function (error) {
+      setSourceStatus(error.message || "断开失败", "bad");
+      sourceDisconnect.disabled = false;
+    });
+  }
+
+  function setModelStatus(text, kind) {
+    modelStatus.textContent = text || "";
+    modelStatus.className = "zone-status" + (kind ? " " + kind : "");
+  }
+
+  function renderModelData(data) {
+    modelData = data;
+    var current = data.current || {};
+    modelCurrentName.textContent = current.path
+      ? current.path.split("/").pop() : "-";
+    modelCurrentProvider.textContent = current.execution_provider || "-";
+    modelCurrentVersion.textContent = current.model_version || "-";
+    modelSelect.innerHTML = "";
+    (data.available || []).forEach(function (item) {
+      var option = document.createElement("option");
+      option.value = item.path;
+      option.textContent = item.name + " · " + Math.round((item.size || 0) / 1024) + " KB";
+      modelSelect.appendChild(option);
+    });
+    if (current.path) modelSelect.value = current.path;
+    modelSelect.disabled = !modelSelect.options.length;
+    modelApply.disabled = !modelSelect.options.length;
+  }
+
+  function loadModels() {
+    var cameraId = selectedCamera || previewCamera;
+    if (!cameraId) {
+      setModelStatus("没有可用点位", "bad");
+      return;
+    }
+    setModelStatus("加载中");
+    fetch("/api/models?camera_id=" + encodeURIComponent(cameraId), {
+      headers: { "X-Token": token }
+    }).then(function (response) {
+      return readApiJson(response, "模型读取失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "模型读取失败");
+        }
+        return body.data;
+      });
+    }).then(function (data) {
+      renderModelData(data);
+      setModelStatus("已加载", "ok");
+    }).catch(function (error) {
+      setModelStatus(error.message || "模型读取失败", "bad");
+    });
+  }
+
+  function toggleModelImagePanel() {
+    modelImagePanel.hidden = !modelImagePanel.hidden;
+    modelImageToggle.classList.toggle("active", !modelImagePanel.hidden);
+    if (!modelImagePanel.hidden) {
+      loadModels();
+      modelImagePanel.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
+  modelImageToggle.addEventListener("click", toggleModelImagePanel);
+
+  var configUiEnabled = new URLSearchParams(location.search).get("config") === "1";
+  if (!configUiEnabled) {
+    configToggle.hidden = true;
+    configPanel.hidden = true;
+  }
+
+  function toggleConfigPanel() {
+    if (!configUiEnabled) return;
+    configPanel.hidden = !configPanel.hidden;
+    configToggle.classList.toggle("active", !configPanel.hidden);
+    if (!configPanel.hidden) {
+      configPanel.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  }
+
+  configToggle.addEventListener("click", toggleConfigPanel);
+
+  var thresholdOriginal = {};
+  function setThresholdStatus(text, kind) {
+    thresholdStatus.textContent = text || "";
+    thresholdStatus.className = "zone-status" + (kind ? " " + kind : "");
+  }
+
+  function fillThresholdCameras() {
+    var current = thresholdCamera.value || selectedCamera || previewCamera;
+    var cameras = cameraInfo.length ? cameraInfo :
+      (previewCamera ? [{ camera_id: previewCamera }] : []);
+    thresholdCamera.innerHTML = "";
+    cameras.forEach(function (camera) {
+      var option = document.createElement("option");
+      option.value = camera.camera_id;
+      option.textContent = camera.camera_id;
+      thresholdCamera.appendChild(option);
+    });
+    if (cameras.some(function (camera) {
+      return camera.camera_id === current;
+    })) {
+      thresholdCamera.value = current;
+    }
+  }
+
+  function applyThresholdValues(thresholds) {
+    thresholdOriginal = {};
+    Object.keys(thresholdInputs).forEach(function (key) {
+      var value = Number(thresholds[key]);
+      thresholdInputs[key].value = String(value);
+      thresholdOriginal[key] = value;
+    });
+  }
+
+  function loadThresholds() {
+    var cameraId = thresholdCamera.value || selectedCamera || previewCamera;
+    if (!cameraId) {
+      setThresholdStatus("没有可用点位", "bad");
+      return;
+    }
+    if (scenarioByCamera[cameraId] !== "F01") {
+      thresholdSave.disabled = true;
+      setThresholdStatus("F01 告警阈值仅适用于 F01 场景", "bad");
+      return;
+    }
+    thresholdSave.disabled = true;
+    setThresholdStatus("读取中");
+    fetch("/api/thresholds?camera_id=" + encodeURIComponent(cameraId), {
+      headers: { "X-Token": token }
+    }).then(function (response) {
+      return readApiJson(response, "告警阈值读取失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "告警阈值读取失败");
+        }
+        return body.data;
+      });
+    }).then(function (data) {
+      applyThresholdValues(data.thresholds || {});
+      thresholdSave.disabled = false;
+      var customZones = (data.zones || []).filter(function (zone) {
+        return zone.thresholds && Object.keys(zone.thresholds).some(function (key) {
+          var prefix = zone.category === "queue" ? "queue_" : "";
+          return Number(zone.thresholds[key]) !==
+            Number(data.thresholds[prefix + key]);
+        });
+      }).length;
+      setThresholdStatus(
+        customZones ? "已读取 · " + customZones + " 个区域有独立阈值" : "已读取",
+        "ok");
+    }).catch(function (error) {
+      thresholdSave.disabled = true;
+      setThresholdStatus(error.message || "告警阈值读取失败", "bad");
+    });
+  }
+
+  function saveThresholds() {
+    var cameraId = thresholdCamera.value || selectedCamera || previewCamera;
+    if (!cameraId) {
+      setThresholdStatus("没有可用点位", "bad");
+      return;
+    }
+    if (scenarioByCamera[cameraId] !== "F01") {
+      setThresholdStatus("F01 告警阈值仅适用于 F01 场景", "bad");
+      return;
+    }
+    var values = {};
+    for (var key in thresholdInputs) {
+      if (!Object.prototype.hasOwnProperty.call(thresholdInputs, key)) continue;
+      var value = Number(thresholdInputs[key].value);
+      var isCount = key.endsWith("_n");
+      var max = isCount ? 10000 : 86400;
+      if ((isCount && !Number.isInteger(value)) || !Number.isFinite(value) ||
+          value < 0 || value > max) {
+        setThresholdStatus(
+          isCount ? "人数阈值须为 0 到 10000 的整数"
+                  : "持续时间须为 0 到 86400 的秒数", "bad");
+        thresholdInputs[key].focus();
+        return;
+      }
+      values[key] = isCount ? value : Math.round(value * 10) / 10;
+    }
+    for (var prefix of ["", "queue_"]) {
+      if (values[prefix + "warn_n"] < 1 ||
+          values[prefix + "esc_n"] < 1 ||
+          values[prefix + "rec_n"] > values[prefix + "warn_n"] ||
+          values[prefix + "warn_n"] > values[prefix + "esc_n"]) {
+        setThresholdStatus(
+          "请满足：恢复人数 ≤ 预警人数 ≤ 升级人数，且预警/升级人数大于 0",
+          "bad");
+        return;
+      }
+    }
+    var updates = {};
+    Object.keys(values).forEach(function (field) {
+      if (values[field] !== thresholdOriginal[field]) {
+        updates[field] = values[field];
+      }
+    });
+    if (!Object.keys(updates).length) {
+      setThresholdStatus("没有需要保存的修改", "ok");
+      return;
+    }
+    thresholdSave.disabled = true;
+    setThresholdStatus("保存中");
+    fetch("/api/thresholds?camera_id=" + encodeURIComponent(cameraId) +
+      "&scenario=F01", {
+      method: "PUT",
+      headers: requestHeaders(),
+      body: JSON.stringify(updates)
+    }).then(function (response) {
+      return readApiJson(response, "告警阈值保存失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "告警阈值保存失败");
+        }
+        return body.data;
+      });
+    }).then(function (data) {
+      applyThresholdValues(data.thresholds || values);
+      thresholdSave.disabled = false;
+      setThresholdStatus("阈值已保存并立即生效", "ok");
+    }).catch(function (error) {
+      thresholdSave.disabled = false;
+      setThresholdStatus(error.message || "告警阈值保存失败", "bad");
+    });
+  }
+
+  function toggleThresholdEditor() {
+    thresholdEditorActive = !thresholdEditorActive;
+    thresholdToolbar.hidden = !thresholdEditorActive;
+    thresholdToggle.classList.toggle("active", thresholdEditorActive);
+    if (thresholdEditorActive) {
+      fillThresholdCameras();
+      loadThresholds();
+    } else {
+      setThresholdStatus("");
+    }
+  }
+
+  thresholdToggle.addEventListener("click", toggleThresholdEditor);
+  thresholdCamera.addEventListener("change", loadThresholds);
+  thresholdLoad.addEventListener("click", loadThresholds);
+  thresholdSave.addEventListener("click", saveThresholds);
+
+  modelApply.addEventListener("click", function () {
+    if (!modelData || !modelSelect.value) return;
+    var current = modelData.current || {};
+    setModelStatus("切换中");
+    modelApply.disabled = true;
+    fetch("/api/models?camera_id=" + encodeURIComponent(
+      modelData.camera_id || selectedCamera || previewCamera), {
+      method: "PUT",
+      headers: requestHeaders(),
+      body: JSON.stringify({
+        backend: "onnx",
+        path: modelSelect.value,
+        input_size: Number(current.input_size) || 640,
+        threads: Number(current.threads) || 8,
+        conf: Number(current.conf) || 0.25,
+        iou: Number(current.iou) || 0.45,
+        persist: true
+      })
+    }).then(function (response) {
+      return readApiJson(response, "模型切换失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "模型切换失败");
+        }
+        return body.data;
+      });
+    }).then(function (data) {
+      renderModelData(data);
+      setModelStatus("模型已切换", "ok");
+      refresh();
+    }).catch(function (error) {
+      setModelStatus(error.message || "模型切换失败", "bad");
+    }).then(function () {
+      modelApply.disabled = false;
+    });
+  });
+
+  function renderImageDetection(file, data) {
+    if (imageDetectUrl) URL.revokeObjectURL(imageDetectUrl);
+    imageDetectUrl = URL.createObjectURL(file);
+    var image = new Image();
+    image.onload = function () {
+      imageDetectCanvas.width = image.naturalWidth;
+      imageDetectCanvas.height = image.naturalHeight;
+      var ctx = imageDetectCanvas.getContext("2d");
+      ctx.drawImage(image, 0, 0);
+      var colors = {
+        person: "#29d278",
+        vehicle: "#4291ff",
+        non_motor: "#ffb037"
+      };
+      var lineWidth = Math.max(2, Math.round(image.naturalWidth / 400));
+      var fontSize = Math.max(13, Math.round(image.naturalWidth / 65));
+      (data.detections || []).forEach(function (detection) {
+        var box = detection.box || [];
+        if (box.length !== 4) return;
+        var x = box[0] * image.naturalWidth;
+        var y = box[1] * image.naturalHeight;
+        var w = box[2] * image.naturalWidth;
+        var h = box[3] * image.naturalHeight;
+        var color = colors[detection.class] || "#e7edf7";
+        ctx.strokeStyle = color;
+        ctx.lineWidth = lineWidth;
+        ctx.strokeRect(x, y, Math.max(1, w), Math.max(1, h));
+        var label = (detection.label || detection.class || "目标") +
+          " " + Math.round(Number(detection.confidence || 0) * 100) + "%";
+        ctx.font = fontSize + "px Microsoft YaHei, sans-serif";
+        var labelWidth = ctx.measureText(label).width + 10;
+        var labelHeight = fontSize + 8;
+        var labelY = y >= labelHeight ? y - labelHeight : y + 1;
+        ctx.fillStyle = color;
+        ctx.fillRect(x, labelY, labelWidth, labelHeight);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(label, x + 5, labelY + fontSize + 1);
+      });
+      imageDetectResults.textContent =
+        "尺寸 " + data.width + "×" + data.height +
+        " · 目标 " + data.count +
+        "（人 " + data.person_count + " / 车 " + data.vehicle_count +
+        " / 非机动车 " + data.non_motor_count + "）" +
+        " · " + data.inference_ms + " ms" +
+        " · " + data.model_version +
+        " · " + data.execution_provider;
+    };
+    image.src = imageDetectUrl;
+  }
+
+  imageDetectRun.addEventListener("click", function () {
+    var file = imageDetectFile.files && imageDetectFile.files[0];
+    if (!file) {
+      imageDetectStatus.textContent = "请选择图片";
+      imageDetectStatus.className = "zone-status bad";
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      imageDetectStatus.textContent = "图片不能超过 20MB";
+      imageDetectStatus.className = "zone-status bad";
+      return;
+    }
+    var request = new XMLHttpRequest();
+    request.open("POST", "/api/detect/image");
+    request.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+    request.setRequestHeader("Content-Type", file.type || "application/octet-stream");
+    imageDetectStatus.textContent = "检测中";
+    imageDetectStatus.className = "zone-status";
+    imageDetectRun.disabled = true;
+    request.addEventListener("load", function () {
+      imageDetectRun.disabled = false;
+      try {
+        var body = JSON.parse(request.responseText);
+        if (!body.ok) {
+          throw new Error((body.error && body.error.msg) || "图片检测失败");
+        }
+        renderImageDetection(file, body.data);
+        imageDetectStatus.textContent = "检测完成";
+        imageDetectStatus.className = "zone-status ok";
+      } catch (error) {
+        imageDetectStatus.textContent = error.message || "图片检测失败";
+        imageDetectStatus.className = "zone-status bad";
+      }
+    });
+    request.addEventListener("error", function () {
+      imageDetectRun.disabled = false;
+      imageDetectStatus.textContent = "图片上传失败";
+      imageDetectStatus.className = "zone-status bad";
+    });
+    request.send(file);
+  });
+
+  function toggleSourceEditor() {
+    sourceEditorActive = !sourceEditorActive;
+    sourceToolbar.hidden = !sourceEditorActive;
+    sourceToggle.classList.toggle("active", sourceEditorActive);
+    if (sourceEditorActive && zoneEditorActive) {
+      zoneEditorActive = false;
+      zoneToolbar.hidden = true;
+      zoneToggle.classList.remove("active");
+      livePanel.classList.remove("editing");
+      drawZoneCanvas();
+    }
+    if (sourceEditorActive) loadSource();
+    else setSourceStatus("");
+  }
+
+  sourceToggle.addEventListener("click", toggleSourceEditor);
+  sourceType.addEventListener("change", syncSourceEditor);
+  sourceDisconnect.addEventListener("click", disconnectSource);
+  sourceFile.addEventListener("change", function () {
+    sourcePath.value = "";
+    if (!sourceFile.files.length) return;
+    setSourceStatus("上传中");
+    var file = sourceFile.files[0];
+    var request = new XMLHttpRequest();
+    request.open("POST", "/api/sources/upload");
+    request.setRequestHeader("X-Token", token);
+    request.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+    request.upload.addEventListener("progress", function (event) {
+      if (event.lengthComputable) {
+        setSourceStatus("上传 " + Math.round(event.loaded * 100 / event.total) + "%");
+      }
+    });
+    request.addEventListener("load", function () {
+      try {
+        var body = JSON.parse(request.responseText);
+        if (!body.ok) throw new Error((body.error && body.error.msg) || "上传失败");
+        sourcePath.value = body.data.path;
+        setSourceStatus("上传完成，可点击连接", "ok");
+      } catch (error) {
+        setSourceStatus(error.message, "bad");
+      }
+    });
+    request.addEventListener("error", function () {
+      setSourceStatus("上传失败", "bad");
+    });
+    request.send(file);
+  });
+  sourceSave.addEventListener("click", function () {
+    var cameraId = selectedCamera || previewCamera;
+    var scenario = sceneInfo(cameraId).scenario;
+    if (!cameraId || !scenario) return;
+    setSourceStatus("连接中");
+    fetch("/api/sources?camera_id=" + encodeURIComponent(cameraId) +
+      "&scenario=" + encodeURIComponent(scenario), {
+      method: "PUT",
+      headers: {
+        "X-Token": token,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        source: sourceType.value,
+        uri: sourceType.value === "rtsp"
+          ? sourceUri.value.trim() : sourcePath.value.trim(),
+        width: Number(sourceWidth.value) || 704,
+        height: Number(sourceHeight.value) || 576,
+        fps: Number(sourceFps.value) || 10
+      })
+    }).then(function (response) {
+      return readApiJson(response, "RTSP 切换失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "切换失败");
+        }
+        return body.data;
+      });
+    }).then(function () {
+      setSourceStatus(sourceType.value === "rtsp" ? "已切换" : "已切换离线视频", "ok");
+      previewStreaming = false;
+      startPreview(true);
+      refresh();
+    }).catch(function (error) {
+      setSourceStatus(error.message || "切换失败", "bad");
+    });
+  });
+
+  sourceUploadTest.addEventListener("click", function () {
+    if (!sourceFile.files.length) {
+      setSourceStatus("请先选择离线视频文件", "bad");
+      return;
+    }
+    var cameraId = selectedCamera || previewCamera;
+    var scenario = sceneInfo(cameraId).scenario;
+    if (!cameraId || !scenario) return;
+    var file = sourceFile.files[0];
+    setSourceStatus("上传中");
+    var request = new XMLHttpRequest();
+    request.open("POST", "/api/sources/upload");
+    request.setRequestHeader("X-Token", token);
+    request.setRequestHeader("X-Filename", encodeURIComponent(file.name));
+    request.upload.addEventListener("progress", function (event) {
+      if (event.lengthComputable) {
+        setSourceStatus("上传 " + Math.round(event.loaded * 100 / event.total) + "%");
+      }
+    });
+    request.addEventListener("load", function () {
+      try {
+        var body = JSON.parse(request.responseText);
+        if (!body.ok) throw new Error((body.error && body.error.msg) || "上传失败");
+        sourcePath.value = body.data.path;
+        setSourceStatus("切换离线视频");
+        sourceSave.click();
+      } catch (error) {
+        setSourceStatus(error.message, "bad");
+      }
+    });
+    request.addEventListener("error", function () {
+      setSourceStatus("上传失败", "bad");
+    });
+    request.send(file);
+  });
+
+  function activeScenario() {
+    if (!zoneDoc || zoneScenarioIndex < 0) return null;
+    return zoneDoc.scenarios[zoneScenarioIndex] || null;
+  }
+
+  function activeZone() {
+    var scenario = activeScenario();
+    if (!scenario || zoneIndex < 0) return null;
+    return scenario.zones[zoneIndex] || null;
+  }
+
+  function zoneDisplayName(zone) {
+    var name = (zone && zone.attrs && zone.attrs.label) ||
+      (zone && zone.zone_id) || "";
+    var segment = zone && zone.attrs && zone.attrs.segment_id;
+    return name + (segment ? " · " + segment : "");
+  }
+
+  function zoneCategoryOf(zone, scenarioName) {
+    if (zone && zone.attrs && zone.attrs.category) {
+      return zone.attrs.category;
+    }
+    if (!zone) return "";
+    var zoneId = zone.zone_id || "";
+    var direct = {
+      side_a: "side_a", fence_band: "fence_band", side_b: "side_b",
+      opening: "opening", occlusion: "occlusion", waiting: "waiting",
+      zebra: "zebra", vehicle_lane: "vehicle_lane",
+      stop_line: "stop_line", conflict: "conflict"
+    };
+    if (direct[zoneId]) return direct[zoneId];
+    if (scenarioName === "F01") {
+      return zone.attrs && zone.attrs.exclude ? "exclude" : "watch";
+    }
+    if (scenarioName === "F04") return "approach";
+    return zoneId;
+  }
+
+  function fillZoneCategories(zone, scenarioName) {
+    zoneCategory.innerHTML = "";
+    var scenario = scenarioName || (activeScenario() || {}).scenario || "";
+    var options = zoneCategories[scenario] ||
+      [["other", "其他"]];
+    var current = zoneCategoryOf(zone, scenario);
+    options.forEach(function (item) {
+      var option = document.createElement("option");
+      option.value = item[0];
+      option.textContent = item[1];
+      zoneCategory.appendChild(option);
+    });
+    if (options.some(function (item) { return item[0] === current; })) {
+      zoneCategory.value = current;
+    } else {
+      zoneCategory.value = options[0][0];
+    }
+  }
+
+  function clamp01(value) {
+    return Math.max(0, Math.min(1, value));
+  }
+
+  function rectanglePoints(x1, y1, x2, y2) {
+    var left = Math.min(x1, x2), right = Math.max(x1, x2);
+    var top = Math.min(y1, y2), bottom = Math.max(y1, y2);
+    return [
+      [left, top], [right, top], [right, bottom], [left, bottom]
+    ];
+  }
+
+  function pointInPolygon(point, points) {
+    if (!points || points.length < 3) return false;
+    var inside = false;
+    for (var i = 0, j = points.length - 1; i < points.length; j = i++) {
+      var xi = points[i][0], yi = points[i][1];
+      var xj = points[j][0], yj = points[j][1];
+      if ((yi > point[1]) !== (yj > point[1]) &&
+          point[0] < (xj - xi) * (point[1] - yi) / (yj - yi) + xi) {
+        inside = !inside;
+      }
+    }
+    return inside;
+  }
+
+  function fillCameraOptions() {
+    var current = zoneCamera.value || previewCamera;
+    zoneCamera.innerHTML = "";
+    if (!cameraInfo.length && previewCamera) {
+      cameraInfo = [{ camera_id: previewCamera }];
+    }
+    cameraInfo.forEach(function (camera) {
+      var option = document.createElement("option");
+      option.value = camera.camera_id;
+      option.textContent = camera.camera_id;
+      zoneCamera.appendChild(option);
+    });
+    if (current && cameraInfo.some(function (c) {
+      return c.camera_id === current;
+    })) {
+      zoneCamera.value = current;
+    }
+  }
+
+  function fillScenarioOptions(preferred) {
+    zoneScenario.innerHTML = "";
+    if (!zoneDoc) return;
+    zoneDoc.scenarios.forEach(function (scenario, index) {
+      var option = document.createElement("option");
+      option.value = String(index);
+      option.textContent = scenario.scenario + " " +
+        (SCENE[scenario.scenario] || "");
+      zoneScenario.appendChild(option);
+    });
+    var target = 0;
+    if (preferred) {
+      for (var i = 0; i < zoneDoc.scenarios.length; i++) {
+        if (zoneDoc.scenarios[i].scenario === preferred) {
+          target = i;
+          break;
+        }
+      }
+    }
+    zoneScenarioIndex = zoneDoc.scenarios.length ? target : -1;
+    if (zoneScenarioIndex >= 0) zoneScenario.value = String(zoneScenarioIndex);
+    fillZoneOptions();
+  }
+
+  function fillZoneOptions(preferred) {
+    var scenario = activeScenario();
+    zoneSelect.innerHTML = "";
+    if (!scenario || !scenario.zones.length) {
+      zoneIndex = -1;
+      var empty = document.createElement("option");
+      empty.value = "-1";
+      empty.textContent = "暂无区域";
+      zoneSelect.appendChild(empty);
+      syncZoneFields();
+      drawZoneCanvas();
+      return;
+    }
+    scenario.zones.forEach(function (zone, index) {
+      var option = document.createElement("option");
+      option.value = String(index);
+      option.textContent = zoneDisplayName(zone) + " [" + zone.kind + "]";
+      zoneSelect.appendChild(option);
+    });
+    var target = 0;
+    if (preferred) {
+      for (var i = 0; i < scenario.zones.length; i++) {
+        if (scenario.zones[i].zone_id === preferred) {
+          target = i;
+          break;
+        }
+      }
+    }
+    zoneIndex = target;
+    zoneSelect.value = String(zoneIndex);
+    syncZoneFields();
+    drawZoneCanvas();
+  }
+
+  function syncZoneFields() {
+    var zone = activeZone();
+    var scenario = activeScenario();
+    zoneIdInput.value = zone ? zone.zone_id : "";
+    zoneNameInput.value = zone
+      ? ((zone.attrs && zone.attrs.label) || "") : "";
+    zoneOverlapInput.value = zone && zone.attrs
+      ? (zone.attrs.overlap_group || "") : "";
+    zoneSegmentInput.value = zone && zone.attrs
+      ? (zone.attrs.segment_id || "") : "";
+    zoneKind.value = zone ? zone.kind : "polygon";
+    zoneIdInput.disabled = !zone;
+    zoneIdInput.title = "可填中文；规则按类别识别，标识只用于显示和去重";
+    zoneNameInput.disabled = !zone;
+    zoneOverlapInput.disabled = !zone;
+    var isF02 = Boolean(scenario && scenario.scenario === "F02");
+    zoneSegmentLabel.hidden = !isF02;
+    zoneSegmentInput.disabled = !zone || !isF02;
+    zoneKind.disabled = !zone;
+    fillZoneCategories(zone, scenario && scenario.scenario);
+    zoneCategory.disabled = !zone;
+  }
+
+  function applyZoneDoc(data, preferredScenario, preferredZone) {
+    zoneDoc = data;
+    zoneFrameW = Number(data.width) || 0;
+    zoneFrameH = Number(data.height) || 0;
+    fillScenarioOptions(preferredScenario);
+    if (preferredZone) fillZoneOptions(preferredZone);
+  }
+
+  function loadZones() {
+    if (!zoneEditorActive) return;
+    var cameraId = zoneCamera.value || previewCamera;
+    if (!cameraId) {
+      setZoneStatus("没有可用点位", "bad");
+      return;
+    }
+    setZoneStatus("加载中");
+    fetch("/api/zones?camera_id=" + encodeURIComponent(cameraId), {
+      headers: { "X-Token": token }
+    }).then(function (response) {
+      return response.json().then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "加载失败");
+        }
+        return body.data;
+      });
+    }).then(function (data) {
+      var oldScenario = activeScenario();
+      var oldZone = activeZone();
+      applyZoneDoc(data, oldScenario && oldScenario.scenario,
+        oldZone && oldZone.zone_id);
+      setZoneStatus("已加载", "ok");
+      previewCamera = data.camera_id;
+      startPreview(true);
+      drawZoneCanvas();
+    }).catch(function (error) {
+      setZoneStatus(error.message || "加载失败", "bad");
+    });
+  }
+
+  function getFrameContentRect(frameWidth, frameHeight) {
+    var rect = liveFrame.getBoundingClientRect();
+    var widthSource = Number(frameWidth || zoneFrameW);
+    var heightSource = Number(frameHeight || zoneFrameH);
+    if (!widthSource || !heightSource) return null;
+    var scale = Math.min(
+      rect.width / widthSource, rect.height / heightSource);
+    var width = widthSource * scale;
+    var height = heightSource * scale;
+    return {
+      left: (rect.width - width) / 2,
+      top: (rect.height - height) / 2,
+      width: width,
+      height: height
+    };
+  }
+
+  function syncDetectionToggle() {
+    detectionToggle.classList.toggle("active", detectionEnabled);
+    detectionToggle.setAttribute(
+      "aria-pressed", detectionEnabled ? "true" : "false");
+    detectionToggle.textContent = detectionEnabled ? "检测框 开" : "检测框 关";
+  }
+
+  function detectionColor(item) {
+    return {
+      person: "#29d278",
+      vehicle: "#4291ff",
+      non_motor: "#ffb037"
+    }[item && item["class"]] || "#e7edf7";
+  }
+
+  function drawDetectionCanvas() {
+    var rect = liveFrame.getBoundingClientRect();
+    var dpr = window.devicePixelRatio || 1;
+    var pixelWidth = Math.max(1, Math.round(rect.width * dpr));
+    var pixelHeight = Math.max(1, Math.round(rect.height * dpr));
+    if (detectionCanvas.width !== pixelWidth ||
+        detectionCanvas.height !== pixelHeight) {
+      detectionCanvas.width = pixelWidth;
+      detectionCanvas.height = pixelHeight;
+    }
+    var ctx = detectionCanvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+    if (!detectionEnabled || !detectionData) return;
+    var content = getFrameContentRect(
+      detectionData.width, detectionData.height);
+    if (!content) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(content.left, content.top, content.width, content.height);
+    ctx.clip();
+    ctx.globalAlpha = detectionData.stale ? 0.42 : 1;
+    ctx.font = "12px Microsoft YaHei, sans-serif";
+    ctx.textBaseline = "top";
+    (detectionData.detections || []).forEach(function (item) {
+      var box = item.box || [];
+      if (box.length !== 4) return;
+      var x = content.left + Number(box[0]) * content.width;
+      var y = content.top + Number(box[1]) * content.height;
+      var width = Number(box[2]) * content.width;
+      var height = Number(box[3]) * content.height;
+      if (width < 1 || height < 1) return;
+      var color = detectionColor(item);
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(x, y, width, height);
+      var label = (item.label || item["class"] || "目标") + " " +
+        Math.round((Number(item.confidence) || 0) * 100) + "%";
+      var labelWidth = ctx.measureText(label).width + 10;
+      var labelHeight = 18;
+      var labelY = y >= labelHeight ? y - labelHeight : y;
+      ctx.fillStyle = color;
+      ctx.fillRect(x, labelY, labelWidth, labelHeight);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(label, x + 5, labelY + 3);
+    });
+    ctx.restore();
+  }
+
+  function loadDetections() {
+    if (!detectionEnabled || !previewCamera || detectionLoading ||
+        document.hidden) return;
+    detectionLoading = true;
+    fetch("/api/detections?camera_id=" + encodeURIComponent(previewCamera), {
+      headers: { "X-Token": token }
+    }).then(function (response) {
+      return readApiJson(response, "检测结果读取失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "检测结果读取失败");
+        }
+        return body.data;
+      });
+    }).then(function (data) {
+      if (data.camera_id !== previewCamera) return;
+      detectionData = data;
+      drawDetectionCanvas();
+    }).catch(function () {
+      // Preview remains usable while inference is starting or reconnecting.
+    }).then(function () {
+      detectionLoading = false;
+    });
+  }
+
+  syncDetectionToggle();
+  detectionToggle.addEventListener("click", function () {
+    detectionEnabled = !detectionEnabled;
+    localStorage.setItem("k3.detections", detectionEnabled ? "1" : "0");
+    syncDetectionToggle();
+    drawDetectionCanvas();
+    if (detectionEnabled) loadDetections();
+  });
+  setInterval(loadDetections, 300);
+
+  function drawZoneCanvas() {
+    var rect = liveFrame.getBoundingClientRect();
+    var dpr = window.devicePixelRatio || 1;
+    var pixelWidth = Math.max(1, Math.round(rect.width * dpr));
+    var pixelHeight = Math.max(1, Math.round(rect.height * dpr));
+    if (zoneCanvas.width !== pixelWidth || zoneCanvas.height !== pixelHeight) {
+      zoneCanvas.width = pixelWidth;
+      zoneCanvas.height = pixelHeight;
+    }
+    var ctx = zoneCanvas.getContext("2d");
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, rect.width, rect.height);
+    if (!zoneEditorActive || !zoneDoc) return;
+    var scenario = activeScenario();
+    var content = getFrameContentRect();
+    if (!scenario || !content) return;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(content.left, content.top, content.width, content.height);
+    ctx.clip();
+    scenario.zones.forEach(function (zone, index) {
+      if (!zone.points || !zone.points.length) return;
+      var category = zoneCategoryOf(zone, scenario.scenario);
+      var color = zoneColors[category] || zoneColors[zone.zone_id] || "#9aa7bd";
+      if (multiZoneCategories[category]) {
+        var siblings = scenario.zones.filter(function (item) {
+          return zoneCategoryOf(item, scenario.scenario) === category;
+        });
+        var siblingIndex = siblings.indexOf(zone);
+        if (siblingIndex > 0) {
+          color = shadeColor(color, 1 - Math.min(siblingIndex, 4) * 0.12);
+        }
+      }
+      var isActive = index === zoneIndex;
+      ctx.beginPath();
+      zone.points.forEach(function (point, pointIndex) {
+        var x = content.left + point[0] * content.width;
+        var y = content.top + point[1] * content.height;
+        if (pointIndex === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      if (zone.kind !== "line" && zone.points.length >= 3) {
+        ctx.closePath();
+        ctx.globalAlpha = isActive ? 0.18 : 0.08;
+        ctx.fillStyle = color;
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = isActive ? 3 : 2;
+      ctx.stroke();
+      var first = zone.points[0];
+      ctx.font = "12px Microsoft YaHei, sans-serif";
+      ctx.fillStyle = color;
+      ctx.fillText(zoneDisplayName(zone),
+        content.left + first[0] * content.width + 5,
+        content.top + first[1] * content.height - 5);
+      if (isActive) {
+        zone.points.forEach(function (point) {
+          ctx.beginPath();
+          ctx.arc(content.left + point[0] * content.width,
+            content.top + point[1] * content.height,
+            4, 0, Math.PI * 2);
+          ctx.fillStyle = "#f4f8ff";
+          ctx.fill();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 2;
+          ctx.stroke();
+        });
+      }
+    });
+    ctx.restore();
+  }
+
+  function shadeColor(hex, factor) {
+    var value = hex.replace("#", "");
+    if (value.length === 3) {
+      value = value.split("").map(function (ch) { return ch + ch; }).join("");
+    }
+    var number = parseInt(value, 16);
+    var red = Math.round(((number >> 16) & 255) * factor);
+    var green = Math.round(((number >> 8) & 255) * factor);
+    var blue = Math.round((number & 255) * factor);
+    return "#" + [red, green, blue].map(function (part) {
+      return Math.max(0, Math.min(255, part)).toString(16).padStart(2, "0");
+    }).join("");
+  }
+
+  function toggleZoneEditor() {
+    zoneEditorActive = !zoneEditorActive;
+    if (zoneEditorActive && sourceEditorActive) {
+      sourceEditorActive = false;
+      sourceToolbar.hidden = true;
+      sourceToggle.classList.remove("active");
+      setSourceStatus("");
+    }
+    livePanel.classList.toggle("editing", zoneEditorActive);
+    zoneToolbar.hidden = !zoneEditorActive;
+    zoneToggle.classList.toggle("active", zoneEditorActive);
+    if (zoneEditorActive) {
+      fillCameraOptions();
+      loadZones();
+    } else {
+      setZoneStatus("");
+      drawZoneCanvas();
+    }
+  }
+
+  zoneToggle.addEventListener("click", toggleZoneEditor);
+  window.addEventListener("resize", function () {
+    window.requestAnimationFrame(function () {
+      drawDetectionCanvas();
+      drawZoneCanvas();
+    });
+  });
+  zoneCamera.addEventListener("change", function () {
+    selectCamera(zoneCamera.value, false);
+    loadZones();
+  });
+  zoneScenario.addEventListener("change", function () {
+    zoneScenarioIndex = Number(zoneScenario.value);
+    fillZoneOptions();
+  });
+  zoneSelect.addEventListener("change", function () {
+    zoneIndex = Number(zoneSelect.value);
+    syncZoneFields();
+    drawZoneCanvas();
+  });
+  zoneIdInput.addEventListener("change", function () {
+    var zone = activeZone();
+    if (!zone) return;
+    var next = zoneIdInput.value.trim();
+    if (!next) {
+      zoneIdInput.value = zone.zone_id;
+      return;
+    }
+    var scenario = activeScenario();
+    if (scenario.zones.some(function (item, index) {
+      return index !== zoneIndex && item.zone_id === next;
+    })) {
+      setZoneStatus("区域名称重复", "bad");
+      zoneIdInput.value = zone.zone_id;
+      return;
+    }
+    zone.zone_id = next;
+    fillZoneOptions(next);
+    setZoneStatus("未保存");
+  });
+  zoneNameInput.addEventListener("input", function () {
+    var zone = activeZone();
+    if (!zone) return;
+    zone.attrs = zone.attrs || {};
+    var label = zoneNameInput.value.trim();
+    if (label) zone.attrs.label = label;
+    else delete zone.attrs.label;
+    drawZoneCanvas();
+    setZoneStatus("未保存");
+  });
+  zoneNameInput.addEventListener("change", function () {
+    var zone = activeZone();
+    if (zone) fillZoneOptions(zone.zone_id);
+  });
+  zoneOverlapInput.addEventListener("input", function () {
+    var zone = activeZone();
+    if (!zone) return;
+    zone.attrs = zone.attrs || {};
+    var group = zoneOverlapInput.value.trim();
+    if (group) zone.attrs.overlap_group = group;
+    else delete zone.attrs.overlap_group;
+    setZoneStatus("未保存");
+  });
+  zoneKind.addEventListener("change", function () {
+    var zone = activeZone();
+    if (!zone) return;
+    zone.kind = zoneKind.value;
+    fillZoneOptions(zone.zone_id);
+    setZoneStatus("未保存");
+  });
+  zoneCategory.addEventListener("change", function () {
+    var zone = activeZone();
+    if (!zone) return;
+    zone.attrs = zone.attrs || {};
+    zone.attrs.category = zoneCategory.value;
+    if (zone.attrs.category === "exclude") zone.attrs.exclude = true;
+    else delete zone.attrs.exclude;
+    if (zone.attrs.category === "opening") zone.attrs.opening = true;
+    else delete zone.attrs.opening;
+    setZoneStatus("未保存");
+  });
+  zoneSegmentInput.addEventListener("input", function () {
+    var zone = activeZone();
+    var scenario = activeScenario();
+    if (!zone || !scenario || scenario.scenario !== "F02") return;
+    zone.attrs = zone.attrs || {};
+    var segment = zoneSegmentInput.value.trim();
+    if (segment) zone.attrs.segment_id = segment;
+    else delete zone.attrs.segment_id;
+    drawZoneCanvas();
+    setZoneStatus("未保存");
+  });
+  zoneSegmentInput.addEventListener("change", function () {
+    var zone = activeZone();
+    if (zone) fillZoneOptions(zone.zone_id);
+  });
+  zoneAdd.addEventListener("click", function () {
+    var scenario = activeScenario();
+    if (!scenario) return;
+    var sequence = scenario.zones.length + 1;
+    var name = "zone-" + sequence;
+    while (scenario.zones.some(function (item) {
+      return item.zone_id === name;
+    })) {
+      sequence += 1;
+      name = "zone-" + sequence;
+    }
+    var category = zoneCategory.value || "watch";
+    var attrs = { label: "区域 " + sequence, category: category };
+    var scenarioName = scenario.scenario;
+    if (scenarioName === "F02" && zoneSegmentInput.value.trim()) {
+      attrs.segment_id = zoneSegmentInput.value.trim();
+    }
+    if (category === "exclude") attrs.exclude = true;
+    if (category === "opening") attrs.opening = true;
+    scenario.zones.push({
+      zone_id: name,
+      kind: zoneKind.value || "polygon",
+      points: [],
+      attrs: attrs
+    });
+    zoneIndex = scenario.zones.length - 1;
+    fillZoneOptions(name);
+    setZoneStatus("点击画面添加点");
+  });
+  zoneRedraw.addEventListener("click", function () {
+    var zone = activeZone();
+    if (!zone) return;
+    zone.points = [];
+    setZoneStatus("点击画面添加点");
+    drawZoneCanvas();
+  });
+  zoneUndo.addEventListener("click", function () {
+    var zone = activeZone();
+    if (!zone || !zone.points.length) return;
+    zone.points.pop();
+    setZoneStatus("未保存");
+    drawZoneCanvas();
+  });
+  zoneDelete.addEventListener("click", function () {
+    var scenario = activeScenario();
+    var zone = activeZone();
+    if (!scenario || !zone) return;
+    scenario.zones.splice(zoneIndex, 1);
+    fillZoneOptions();
+    setZoneStatus("未保存");
+  });
+  zoneSave.addEventListener("click", function () {
+    var scenario = activeScenario();
+    if (!scenario) return;
+    var cameraId = zoneDoc && zoneDoc.camera_id;
+    setZoneStatus("保存中");
+    fetch("/api/zones?camera_id=" + encodeURIComponent(cameraId) +
+      "&scenario=" + encodeURIComponent(scenario.scenario), {
+      method: "PUT",
+      headers: {
+        "X-Token": token,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({ zones: scenario.zones })
+    }).then(function (response) {
+      return readApiJson(response, "区域保存失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "保存失败");
+        }
+        return body.data;
+      });
+    }).then(function (data) {
+      applyZoneDoc(data, scenario.scenario, activeZone() && activeZone().zone_id);
+      setZoneStatus("已保存", "ok");
+    }).catch(function (error) {
+      setZoneStatus(error.message || "保存失败", "bad");
+    });
+  });
+  function copyPoints(points) {
+    return points.map(function (point) { return [point[0], point[1]]; });
+  }
+
+  function distanceToSegment(px, py, x1, y1, x2, y2) {
+    var dx = x2 - x1, dy = y2 - y1;
+    if (dx === 0 && dy === 0) {
+      return Math.hypot(px - x1, py - y1);
+    }
+    var t = Math.max(0, Math.min(1,
+      ((px - x1) * dx + (py - y1) * dy) / (dx * dx + dy * dy)));
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  }
+
+  function pointerPosition(event) {
+    var content = getFrameContentRect();
+    if (!content) return null;
+    var rect = zoneCanvas.getBoundingClientRect();
+    var px = event.clientX - rect.left;
+    var py = event.clientY - rect.top;
+    var inside = px >= content.left && px <= content.left + content.width &&
+      py >= content.top && py <= content.top + content.height;
+    return {
+      px: px, py: py, inside: inside, content: content,
+      x: clamp01((px - content.left) / content.width),
+      y: clamp01((py - content.top) / content.height)
+    };
+  }
+
+  function vertexAt(zone, position) {
+    var best = -1, bestDistance = 12;
+    zone.points.forEach(function (point, index) {
+      var x = position.content.left + point[0] * position.content.width;
+      var y = position.content.top + point[1] * position.content.height;
+      var distance = Math.hypot(position.px - x, position.py - y);
+      if (distance <= bestDistance) {
+        bestDistance = distance;
+        best = index;
+      }
+    });
+    return best;
+  }
+
+  function nearLine(zone, position) {
+    if (!zone.points || zone.points.length !== 2) return false;
+    var x1 = position.content.left + zone.points[0][0] * position.content.width;
+    var y1 = position.content.top + zone.points[0][1] * position.content.height;
+    var x2 = position.content.left + zone.points[1][0] * position.content.width;
+    var y2 = position.content.top + zone.points[1][1] * position.content.height;
+    return distanceToSegment(position.px, position.py, x1, y1, x2, y2) <= 10;
+  }
+
+  function moveZonePoints(points, dx, dy) {
+    var minX = Math.min.apply(null, points.map(function (p) { return p[0]; }));
+    var maxX = Math.max.apply(null, points.map(function (p) { return p[0]; }));
+    var minY = Math.min.apply(null, points.map(function (p) { return p[1]; }));
+    var maxY = Math.max.apply(null, points.map(function (p) { return p[1]; }));
+    dx = Math.max(-minX, Math.min(1 - maxX, dx));
+    dy = Math.max(-minY, Math.min(1 - maxY, dy));
+    return points.map(function (point) {
+      return [clamp01(point[0] + dx), clamp01(point[1] + dy)];
+    });
+  }
+
+  function beginZoneDrag(event, mode, position, index) {
+    var zone = activeZone();
+    if (!zone) return;
+    zoneDrag = {
+      mode: mode,
+      index: index,
+      startX: position.x,
+      startY: position.y,
+      lastX: position.x,
+      lastY: position.y,
+      origPoints: copyPoints(zone.points),
+      anchor: mode === "vertex" && zone.kind === "rect"
+        ? copyPoints([zone.points[(index + 2) % 4]])[0] : null,
+      changed: false
+    };
+    zoneCanvas.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  }
+
+  zoneCanvas.addEventListener("pointerdown", function (event) {
+    if (!zoneEditorActive) return;
+    var zone = activeZone();
+    var position = pointerPosition(event);
+    if (!zone || !position || !position.inside) return;
+    if (!zone.points.length) {
+      if (zone.kind === "rect") {
+        zone.points = rectanglePoints(position.x, position.y,
+          position.x, position.y);
+        beginZoneDrag(event, "rect", position, -1);
+      } else {
+        beginZoneDrag(event, "add", position, -1);
+      }
+      return;
+    }
+    var vertex = vertexAt(zone, position);
+    if (vertex >= 0) {
+      beginZoneDrag(event, "vertex", position, vertex);
+      return;
+    }
+    if (zone.points.length >= 3 &&
+        pointInPolygon([position.x, position.y], zone.points)) {
+      beginZoneDrag(event, "move", position, -1);
+      return;
+    }
+    if (zone.kind === "line" && nearLine(zone, position)) {
+      beginZoneDrag(event, "move", position, -1);
+      return;
+    }
+    if (zone.kind === "line" && zone.points.length >= 2) {
+      setZoneStatus("方向线最多 2 个点", "bad");
+      return;
+    }
+    if (zone.kind === "rect" && zone.points.length >= 4) {
+      setZoneStatus("拖动矩形或顶点调整", "bad");
+      return;
+    }
+    beginZoneDrag(event, "add", position, -1);
+  });
+
+  zoneCanvas.addEventListener("pointermove", function (event) {
+    if (!zoneDrag) return;
+    var zone = activeZone();
+    var position = pointerPosition(event);
+    if (!zone || !position) return;
+    if (zoneDrag.mode === "rect") {
+      zone.points = rectanglePoints(zoneDrag.startX, zoneDrag.startY,
+        position.x, position.y);
+    } else if (zoneDrag.mode === "move") {
+      zone.points = moveZonePoints(zoneDrag.origPoints,
+        position.x - zoneDrag.startX, position.y - zoneDrag.startY);
+    } else if (zoneDrag.mode === "vertex") {
+      if (zone.kind === "rect" && zone.points.length === 4) {
+        zone.points = rectanglePoints(
+          zoneDrag.anchor[0], zoneDrag.anchor[1], position.x, position.y);
+      } else {
+        zone.points = copyPoints(zoneDrag.origPoints);
+        zone.points[zoneDrag.index] = [position.x, position.y];
+      }
+    }
+    if (Math.hypot(position.x - zoneDrag.startX,
+      position.y - zoneDrag.startY) > 0.003) {
+      zoneDrag.changed = true;
+      setZoneStatus("未保存");
+    }
+    drawZoneCanvas();
+    event.preventDefault();
+  });
+
+  zoneCanvas.addEventListener("pointerup", function (event) {
+    if (!zoneDrag) return;
+    var zone = activeZone();
+    if (zone && zoneDrag.mode === "add" && !zoneDrag.changed) {
+      zone.points.push([
+        Number(zoneDrag.startX.toFixed(6)),
+        Number(zoneDrag.startY.toFixed(6))
+      ]);
+      setZoneStatus("未保存");
+    }
+    if (zone && zoneDrag.mode === "rect") {
+      var xs = zone.points.map(function (p) { return p[0]; });
+      var ys = zone.points.map(function (p) { return p[1]; });
+      if (Math.max.apply(null, xs) - Math.min.apply(null, xs) < 0.004 ||
+          Math.max.apply(null, ys) - Math.min.apply(null, ys) < 0.004) {
+        zone.points = [];
+      } else {
+        setZoneStatus("未保存");
+      }
+    }
+    zoneDrag = null;
+    try { zoneCanvas.releasePointerCapture(event.pointerId); } catch (e) {}
+    drawZoneCanvas();
+  });
+
+  zoneCanvas.addEventListener("pointercancel", function () {
+    zoneDrag = null;
+    drawZoneCanvas();
+  });
+
+  function esc(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+  function cls(state) {
+    if (state === "ok") return "ok";
+    if (state === "offline" || state === "reconnecting"
+        || state === "disconnected") return "off";
+    return "idle";
+  }
+  function fpsText(value) {
+    var fps = Number(value) || 0;
+    if (!fps) return "-";
+    return (fps < 1 ? fps.toFixed(1) : fps.toFixed(0)) + " fps";
+  }
+  function stamp(iso) {
+    if (!iso) return "-";
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return iso;
+    var p = function (n) { return String(n).padStart(2, "0"); };
+    return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  function setClock() {
+    var d = new Date(), p = function (n) { return String(n).padStart(2, "0"); };
+    $("clock").textContent = d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " +
+      p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  setInterval(setClock, 1000); setClock();
+
+  function startPreview(force) {
+    if (!previewCamera) return;
+    if (previewStreaming && !force) return;
+    clearTimeout(previewRetryTimer);
+    previewStreaming = true;
+    sourceDisconnectedView = false;
+    previewMeta.textContent = "正在连接实时画面";
+    previewEmpty.textContent = "等待视频画面";
+    previewImg.style.display = "block";
+    previewEmpty.style.display = "none";
+    previewImg.src = "/api/preview/stream?camera_id=" +
+      encodeURIComponent(previewCamera) +
+      "&token=" + encodeURIComponent(token) +
+      "&t=" + Date.now();
+  }
+
+  function recoverStalledPreview(source) {
+    if (!source || source.state !== "ok" || !previewStreaming) return;
+    var previewFps = Number(source.preview_fps) || 0;
+    var previewAgeMs = Number(source.preview_age_ms) || 0;
+    if (previewFps >= 0.2 && previewAgeMs <= 3500) return;
+    var now = Date.now();
+    if (now - previewLastRecoveryAt < 5000) return;
+    previewLastRecoveryAt = now;
+    previewStreaming = false;
+    startPreview(true);
+  }
+
+  function renderHealth(h) {
+    var srcs = h.sources || [];
+    var avail = function (s) { return s.state === "ok" || s.state === "exhausted"; };
+    var okN = srcs.filter(avail).length;
+    var pct = srcs.length ? Math.round(okN * 100 / srcs.length) : 0;
+    $("k-online").textContent = pct + "%";
+    $("k-online").className = "val " + (pct === 100 ? "v-ok" : pct > 0 ? "v-warn" : "v-bad");
+    $("s-online").textContent = okN + " / " + srcs.length + " 路可用";
+    $("k-open").textContent = (h.counts && h.counts.events_open) != null ? h.counts.events_open : "-";
+    var disk = h.device && h.device.disk_used_pct != null ? h.device.disk_used_pct : null;
+    $("k-disk").textContent = disk == null ? "-" : disk.toFixed(1) + "%";
+    $("k-disk").className = "val " + (disk == null ? "" : disk >= 90 ? "v-bad" : disk >= 75 ? "v-warn" : "v-accent");
+    $("s-disk").textContent = h.device && h.device.disk_low_watermark ? "低水位告警" : "本地录像盘";
+    var fpsList = srcs.filter(avail).map(function (s) { return s.fps || 0; });
+    var avg = fpsList.length ? fpsList.reduce(function (a, b) { return a + b; }, 0) / fpsList.length : 0;
+    $("k-fps").textContent = avg ? avg.toFixed(1) + " fps" : "-";
+    var previousCamera = previewCamera;
+    var desiredCamera = zoneEditorActive && zoneCamera.value
+      ? zoneCamera.value : (selectedCamera || previewCamera);
+    var selectedSource = srcs.find(function (source) {
+      return source.camera_id === desiredCamera;
+    });
+    previewCamera = selectedSource ? selectedSource.camera_id :
+      (srcs.length ? srcs[0].camera_id : "");
+    selectedSource = selectedSource || srcs[0];
+    if (previewCamera && selectedCamera !== previewCamera) {
+      selectedCamera = previewCamera;
+      localStorage.setItem("k3.camera", selectedCamera);
+    }
+    if (selectedSource) {
+      var selectedScene = sceneInfo(previewCamera);
+      var disconnected = selectedSource.source_type === "none"
+        || selectedSource.state === "disconnected";
+      if (disconnected) {
+        showSourceDisconnected();
+      } else {
+        recoverStalledPreview(selectedSource);
+        previewMeta.textContent = previewCamera + " · 预览 " +
+          fpsText(selectedSource.preview_fps) + " / 分析 " +
+          fpsText(selectedSource.fps) + " · 目标 " +
+          (selectedSource.detections_last != null
+            ? selectedSource.detections_last : "-") +
+          (Number(selectedSource.excluded_last) > 0
+            ? " · 排除 " + selectedSource.excluded_last : "");
+      }
+      videoScene.textContent = selectedScene.name + " · " +
+        selectedScene.scenario;
+      videoSource.textContent = previewCamera + " · " +
+        (SRC[selectedSource.state] || selectedSource.state || "-") +
+        " · 目标 " + (selectedSource.detections_last != null
+          ? selectedSource.detections_last : "-") +
+        (Number(selectedSource.excluded_last) > 0
+          ? " · 排除 " + selectedSource.excluded_last : "");
+      if (videoDot) {
+        videoDot.style.background = selectedSource.state === "ok"
+          ? "var(--ok)" : "var(--bad)";
+      }
+      if (!disconnected && previewCamera &&
+          (previousCamera !== previewCamera || !previewStreaming)) {
+        startPreview(previousCamera !== previewCamera);
+      }
+    }
+
+    $("cams").innerHTML = srcs.length ? srcs.map(function (s) {
+      var det = s.detections_last != null
+        ? " · 目标 " + s.detections_last + "（人 " + (s.person_count || 0) +
+          " / 车 " + (s.vehicle_count || 0) + "）"
+        : "";
+      if (Number(s.excluded_last) > 0) det += " · 排除 " + s.excluded_last;
+      var notices = [];
+      if (s.frozen) notices.push("画面冻结");
+      if (s.overlap_hint) notices.push(s.overlap_hint);
+      if (s.inference_error) notices.push("检测异常");
+      if (notices.length) det += " · " + notices.join("；");
+      var selected = s.camera_id === previewCamera ? " selected" : "";
+      return '<div class="cam' + selected + '" data-camera="' +
+        esc(s.camera_id) + '"><span class="dot ' + cls(s.state) + '"></span>' +
+        '<span class="cid">' + esc(s.camera_id) + '</span>' +
+        '<span class="state">' + esc((SRC[s.state] || s.state || "-") + det) + '</span>' +
+        '<span class="fps">预览 ' + fpsText(s.preview_fps) +
+        ' / 分析 ' + fpsText(s.fps) + '</span></div>';
+    }).join("") : '<div class="empty">无视频源</div>';
+    updateSceneSelection();
+
+    var sig = h.signal || {};
+    var mode = sig.mode || "-";
+    var modeText = { sim: "模拟", shadow: "影子", off: "关闭" }[mode] || mode;
+    $("k-mode").textContent = modeText;
+    $("k-mode").className = "val " + (mode === "sim" ? "v-cyan" : mode === "shadow" ? "v-warn" : "v-bad");
+    $("s-mode").textContent = sig.junction_id ? sig.junction_id + " · " + (sig.phase || "-") : "未接信号机";
+    $("sig-ts").textContent = sig.source_ts ? "回读 " + stamp(sig.source_ts) : "";
+    $("sig").innerHTML =
+      '<div class="sig-row"><span>运行模式</span><b class="mode-badge ' + (mode === "sim" ? "v-cyan" : mode === "shadow" ? "v-warn" : "v-bad") + '">' + esc(modeText) + '</b></div>' +
+      '<div class="sig-row"><span>路口</span><b>' + esc(sig.junction_id || "-") + '</b></div>' +
+      '<div class="sig-row"><span>当前相位</span><b>' + esc(sig.phase || "-") + '</b></div>' +
+      '<div class="sig-row"><span>相位状态</span><b>' + esc(SUB[sig.sub_state] || sig.sub_state || "-") + '</b></div>' +
+      '<div class="sig-row"><span>故障标志</span><b class="' + (sig.fault ? "sev-critical" : "v-ok") + '">' + esc(sig.fault || "无") + '</b></div>';
+    window.requestAnimationFrame(drawZoneCanvas);
+  }
+
+  function renderEvents(data) {
+    var items = data.items || [];
+    renderEventPager(Number(data.total) || 0);
+    if (!items.length) {
+      eventRows.innerHTML = '<tr><td colspan="8" class="empty">暂无符合筛选条件的事件</td></tr>';
+      return;
+    }
+    eventRows.innerHTML = items.map(function (e) {
+      var detail = e.detail || {};
+      var summary = "-";
+      if (e.scenario === "F01") {
+        summary = "峰值 " + (e.peak || e.count || 0) + " 人";
+        if (e.zone_id) summary += " · " + e.zone_id;
+        if (detail.duration_s != null) {
+          summary += " · 持续 " + Number(detail.duration_s).toFixed(0) + " 秒";
+        }
+        if (detail.peak_density_per_m2 != null) {
+          summary += " · " + Number(detail.peak_density_per_m2).toFixed(2) + " 人/㎡";
+        }
+        if (e.quality && e.quality.low_confidence) summary += " · 低可信";
+      }
+      else if (e.scenario === "F02") {
+        var directions = { a_to_b: "A 侧 → B 侧", b_to_a: "B 侧 → A 侧" };
+        var reasons = {
+          occluded_exit: "离开时处于遮挡区",
+          track_lost_during_crossing: "翻越过程中轨迹中断",
+          band_dwell_timeout: "护栏带停留超时"
+        };
+        summary = "轨迹 #" + (detail.track_id || "-") +
+          (detail.reason === "aborted" ? " · 放弃" :
+            detail.reason === "legal_opening" ? " · 合法开口" : " · 翻越");
+        if (detail.segment_id) summary += " · 护栏段 " + detail.segment_id;
+        if (detail.direction) {
+          summary += " · " + (directions[detail.direction] || detail.direction);
+        }
+        if (detail.review_required) {
+          summary += " · " + (reasons[detail.review_reason] || "需人工确认");
+        }
+      }
+      else if (e.scenario === "F03") summary = detail.reason === "ped_on_zebra" ? "行人占用斑马线时越线" : "过街需求";
+      var displayTime = detail.last_ts || e.event_time;
+      var operatorAck = e.ack_by && ["system", "zone_update", "threshold_changed"].indexOf(e.ack_by) < 0;
+      var evidence = Array.isArray(detail.evidence) ? detail.evidence : [];
+      var actions = evidence.map(function (item) {
+        if (item.kind === "clip") {
+          var clipStatus = item.status || (item.path ? "ready" : "missing");
+          var statusLabels = {
+            pending: "录像生成中",
+            disabled: "录像未启用",
+            missing: "录像缺失",
+            failed: "录像生成失败"
+          };
+          if (clipStatus !== "ready") {
+            return '<span class="event-review" title="' +
+              esc(item.error || clipStatus) + '">' +
+              esc(statusLabels[clipStatus] || "录像不可用") + '</span>';
+          }
+          var clipLabel = item.truncated ? "看录像（截断）" : "看录像";
+          return '<button class="event-action" type="button" data-event-action="evidence" data-event-id="' +
+            esc(e.event_id) + '" data-stage="' + esc(item.stage || "") + '">' +
+            esc(clipLabel) + '</button>';
+        }
+        var label = "看快照";
+        return '<button class="event-action" type="button" data-event-action="evidence" data-event-id="' +
+          esc(e.event_id) + '" data-stage="' + esc(item.stage || "") + '">' +
+          label + '</button>';
+      }).join("");
+      actions += '<button class="event-action" type="button" data-event-action="export" data-event-id="' +
+        esc(e.event_id) + '">导出证据</button>';
+      if (!operatorAck && e.stage !== "closed") {
+        actions += '<button class="event-action primary" type="button" data-event-action="ack" data-event-id="' +
+          esc(e.event_id) + '">确认处置</button>';
+      }
+      var disposition = operatorAck
+        ? "已处置 · " + e.ack_by
+        : (e.stage === "closed" ? "系统结案 · 未人工处置" : "待处置");
+      var review = detail.review_required
+        ? '<span class="event-review">待复核</span>' : "";
+      var submeta = detail.review_required && detail.review_reason
+        ? '<small class="event-submeta">' + esc(detail.review_reason) + '</small>' : "";
+      return '<tr><td>' + esc(stamp(displayTime)) + '</td>' +
+        '<td>' + esc(SCENE[e.scenario] || e.scenario) + '</td>' +
+        '<td class="cid">' + esc(e.camera_id) + '</td>' +
+        '<td class="sev-' + esc(e.severity) + '">' + esc(SEV[e.severity] || e.severity) + '</td>' +
+        '<td><span class="tag ' + esc(e.stage) + '">' + esc(STAGE[e.stage] || e.stage) + '</span></td>' +
+        '<td>' + esc(summary) + review + submeta + '</td>' +
+        '<td>' + esc(disposition) + '</td>' +
+        '<td><div class="event-actions">' + actions + '</div></td></tr>';
+    }).join("");
+  }
+
+  function renderEventPager(total) {
+    var pages = Math.max(1, Math.ceil(total / eventPageSize));
+    if (eventPage > pages) eventPage = pages;
+    var first = total ? (eventPage - 1) * eventPageSize + 1 : 0;
+    var last = Math.min(eventPage * eventPageSize, total);
+    eventPageInfo.textContent = first + "–" + last + " / " + total;
+    eventPagePrev.disabled = eventPage <= 1;
+    eventPageNext.disabled = eventPage >= pages;
+  }
+
+  function setEventStatus(message, kind) {
+    eventStatus.textContent = message || "";
+    eventStatus.className = kind ? kind : "";
+  }
+
+  function closeEvidenceViewer() {
+    evidenceVideo.pause();
+    evidenceVideo.removeAttribute("src");
+    evidenceVideo.load();
+    evidenceImage.removeAttribute("src");
+    evidenceVideo.hidden = true;
+    evidenceImage.hidden = true;
+    evidenceViewer.hidden = true;
+    if (evidenceObjectUrl) URL.revokeObjectURL(evidenceObjectUrl);
+    evidenceObjectUrl = "";
+  }
+
+  function ppmToPng(blob) {
+    return blob.arrayBuffer().then(function (buffer) {
+      var bytes = new Uint8Array(buffer), pos = 0;
+      function readToken() {
+        while (pos < bytes.length) {
+          if (bytes[pos] === 35) {
+            while (pos < bytes.length && bytes[pos] !== 10) pos++;
+          } else if (bytes[pos] === 9 || bytes[pos] === 10 ||
+                     bytes[pos] === 13 || bytes[pos] === 32) {
+            pos++;
+          } else break;
+        }
+        var start = pos;
+        while (pos < bytes.length && bytes[pos] !== 9 && bytes[pos] !== 10 &&
+               bytes[pos] !== 13 && bytes[pos] !== 32 && bytes[pos] !== 35) pos++;
+        return new TextDecoder().decode(bytes.subarray(start, pos));
+      }
+      if (readToken() !== "P6") throw new Error("不支持的快照格式");
+      var width = Number(readToken()), height = Number(readToken()), maxValue = Number(readToken());
+      if (bytes[pos] === 13 && bytes[pos + 1] === 10) pos += 2;
+      else if (bytes[pos] === 9 || bytes[pos] === 10 || bytes[pos] === 13 || bytes[pos] === 32) pos++;
+      var pixelCount = width * height;
+      if (!Number.isInteger(width) || !Number.isInteger(height) ||
+          width <= 0 || height <= 0 || maxValue !== 255 ||
+          bytes.length - pos < pixelCount * 3) {
+        throw new Error("快照数据不完整");
+      }
+      var rgba = new Uint8ClampedArray(pixelCount * 4);
+      for (var i = 0; i < pixelCount; i++) {
+        rgba[i * 4] = bytes[pos + i * 3];
+        rgba[i * 4 + 1] = bytes[pos + i * 3 + 1];
+        rgba[i * 4 + 2] = bytes[pos + i * 3 + 2];
+        rgba[i * 4 + 3] = 255;
+      }
+      var canvas = document.createElement("canvas");
+      canvas.width = width; canvas.height = height;
+      canvas.getContext("2d").putImageData(new ImageData(rgba, width, height), 0, 0);
+      return new Promise(function (resolve, reject) {
+        canvas.toBlob(function (png) {
+          if (png) resolve(png);
+          else reject(new Error("快照转换失败"));
+        }, "image/png");
+      });
+    });
+  }
+
+  function showEvidence(blob, title, kind) {
+    closeEvidenceViewer();
+    evidenceTitle.textContent = title;
+    var prepare = kind === "snapshot" && blob.type.indexOf("portable-pixmap") >= 0
+      ? ppmToPng(blob) : Promise.resolve(blob);
+    prepare.then(function (displayBlob) {
+      evidenceObjectUrl = URL.createObjectURL(displayBlob);
+      if (kind === "clip" || displayBlob.type.indexOf("video/") === 0) {
+        evidenceVideo.src = evidenceObjectUrl;
+        evidenceVideo.hidden = false;
+        evidenceVideo.play().catch(function () {});
+      } else {
+        evidenceImage.src = evidenceObjectUrl;
+        evidenceImage.hidden = false;
+      }
+      evidenceViewer.hidden = false;
+    }).catch(function (error) {
+      setEventStatus(error.message || "证据预览失败", "bad");
+    });
+  }
+
+  function apiError(response, fallback) {
+    return response.text().then(function (text) {
+      try {
+        var body = JSON.parse(text);
+        return (body.error && body.error.msg) || fallback;
+      } catch (error) {
+        return fallback + "（HTTP " + response.status + "）";
+      }
+    });
+  }
+
+  function handleEventAction(button) {
+    var action = button.getAttribute("data-event-action");
+    var eventId = button.getAttribute("data-event-id");
+    if (!eventId) return;
+    button.disabled = true;
+    if (action === "evidence") {
+      var reason = window.prompt("请填写查看事件证据的理由（将写入审计记录）");
+      if (reason == null) { button.disabled = false; return; }
+      reason = reason.trim();
+      if (!reason) {
+        setEventStatus("查看证据需要填写理由", "bad");
+        button.disabled = false;
+        return;
+      }
+      var stage = button.getAttribute("data-stage") || "";
+      setEventStatus("正在读取证据…");
+      fetch("/api/events/" + encodeURIComponent(eventId) + "/evidence?stage=" +
+        encodeURIComponent(stage) + "&reason=" + encodeURIComponent(reason), {
+          headers: { "X-Token": token }
+        }).then(function (response) {
+          if (!response.ok) {
+            return apiError(response, "证据读取失败").then(function (message) {
+              throw new Error(message);
+            });
+          }
+          return response.blob();
+        }).then(function (blob) {
+          showEvidence(blob, "事件 " + eventId + " · " + stage,
+            button.textContent.indexOf("录像") >= 0 ? "clip" : "snapshot");
+          setEventStatus("证据已打开；查看理由已记入审计", "ok");
+        }).catch(function (error) {
+          setEventStatus(error.message || "证据读取失败", "bad");
+        }).then(function () { button.disabled = false; });
+      return;
+    }
+    if (action === "export") {
+      setEventStatus("正在打包事件证据…");
+      fetch("/api/events/" + encodeURIComponent(eventId) + "/export", {
+        headers: { "X-Token": token }
+      }).then(function (response) {
+        if (!response.ok) {
+          return apiError(response, "证据导出失败").then(function (message) {
+            throw new Error(message);
+          });
+        }
+        return response.blob();
+      }).then(function (blob) {
+        var url = URL.createObjectURL(blob);
+        var link = document.createElement("a");
+        link.href = url;
+        link.download = "event-" + eventId + ".zip";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+        setEventStatus("事件证据包已导出", "ok");
+      }).catch(function (error) {
+        setEventStatus(error.message || "证据导出失败", "bad");
+      }).then(function () { button.disabled = false; });
+      return;
+    }
+    if (action === "ack") {
+      var note = window.prompt("填写处置备注（可留空）", "");
+      if (note == null) { button.disabled = false; return; }
+      setEventStatus("正在提交处置…");
+      fetch("/api/events/" + encodeURIComponent(eventId) + "/ack", {
+        method: "POST",
+        headers: requestHeaders(),
+        body: JSON.stringify({ note: note.trim() })
+      }).then(function (response) {
+        return readApiJson(response, "处置失败").then(function (body) {
+          if (!response.ok || !body.ok) {
+            throw new Error((body.error && body.error.msg) || "处置失败");
+          }
+          setEventStatus("事件已处置并结案", "ok");
+          refreshEvents();
+        });
+      }).catch(function (error) {
+        setEventStatus(error.message || "处置失败", "bad");
+      }).then(function () { button.disabled = false; });
+    }
+  }
+
+  function toggleEventScope() {
+    eventScopeActive = !eventScopeActive;
+    eventPage = 1;
+    updateEventScopeButton();
+    refreshEvents();
+  }
+
+  function updateEventScopeButton() {
+    eventScopeToggle.classList.toggle("active", eventScopeActive);
+    eventScopeToggle.textContent = eventScopeActive ? "仅活动事件" : "查看全部";
+  }
+
+  function renderMeta(cfg) {
+    $("site").textContent = cfg.site_id || "-";
+    $("ver").textContent = cfg.config_version || "-";
+    if (Array.isArray(cfg.camera_info)) {
+      cameraInfo = cfg.camera_info;
+      scenarioByCamera = {};
+      (cfg.scenarios || []).forEach(function (scenario) {
+        scenarioByCamera[scenario.camera_id] = scenario.scenario;
+      });
+      if (!selectedCamera || !cameraInfo.some(function (camera) {
+        return camera.camera_id === selectedCamera;
+      })) {
+        selectedCamera = cameraInfo.length ? cameraInfo[0].camera_id : "";
+      }
+      if (zoneEditorActive) fillCameraOptions();
+      if (thresholdEditorActive) fillThresholdCameras();
+      renderSceneSwitch();
+    }
+  }
+
+  function renderSourceMetadata(data) {
+    var sources = data.sources || [];
+    if (!sources.length) return;
+    $("site").textContent = data.site_id || $("site").textContent || "-";
+    cameraInfo = sources.map(function (source) {
+      return {
+        camera_id: source.camera_id,
+        width: source.width,
+        height: source.height,
+        fps: source.fps
+      };
+    });
+    scenarioByCamera = {};
+    sources.forEach(function (source) {
+      scenarioByCamera[source.camera_id] = source.scenario || "";
+    });
+    if (!selectedCamera || !cameraInfo.some(function (camera) {
+      return camera.camera_id === selectedCamera;
+    })) {
+      selectedCamera = cameraInfo[0].camera_id;
+    }
+    if (zoneEditorActive) fillCameraOptions();
+    if (thresholdEditorActive) fillThresholdCameras();
+    renderSceneSwitch();
+  }
+
+  function loadSourceMetadata() {
+    if (sourceMetaLoading ||
+        Date.now() - sourceMetaLastLoad < 10000) return;
+    sourceMetaLoading = true;
+    sourceMetaLastLoad = Date.now();
+    fetch("/api/sources", { headers: { "X-Token": token } })
+      .then(function (response) {
+        return readApiJson(response, "点位信息读取失败").then(function (body) {
+          if (!response.ok || !body.ok) {
+            throw new Error((body.error && body.error.msg) || "读取失败");
+          }
+          return body.data;
+        });
+      }).then(function (data) {
+        renderSourceMetadata(data);
+        sourceMetaLoading = false;
+      }).catch(function () {
+        sourceMetaLastLoad = 0;
+        sourceMetaLoading = false;
+      });
+  }
+
+  var selectedConfigVersion = "";
+  function renderConfigVersions(data) {
+    var rows = data.versions || [];
+    selectedConfigVersion = data.current_version || (rows[0] && rows[0].version) || "";
+    if (!rows.length) {
+      configVersions.innerHTML = "暂无发布记录";
+      return;
+    }
+    configVersions.innerHTML = rows.map(function (row) {
+      return '<button class="config-version' + (row.current ? " current" : "") +
+        '" type="button" data-version="' + esc(row.version) + '">' +
+        '<b>' + esc(row.version) + '</b>' + (row.current ? " · 当前" : "") +
+        '<small>' + esc(row.published_by || "-") + ' · ' + esc(row.updated_at || "-") +
+        '</small></button>';
+    }).join("");
+  }
+  function loadConfigVersions() {
+    return fetch("/api/config/versions", { headers: { "X-Token": token } })
+      .then(function (response) {
+        return readApiJson(response, "版本历史读取失败").then(function (body) {
+          if (!response.ok || !body.ok) {
+            throw new Error((body.error && body.error.msg) || "版本历史读取失败");
+          }
+          renderConfigVersions(body.data);
+        });
+      }).catch(function (error) {
+        configMessage(error.message || "版本历史读取失败", "bad");
+      });
+  }
+  function loadConfigDraft() {
+    configMessage("读取中");
+    fetch("/api/config/draft", { headers: { "X-Token": token } })
+      .then(function (response) {
+        return readApiJson(response, "配置读取失败").then(function (body) {
+          if (!response.ok || !body.ok) {
+            throw new Error((body.error && body.error.msg) || "配置读取失败");
+          }
+          if (!body.data.exists) {
+            return fetch("/api/config", { headers: { "X-Token": token } })
+              .then(function (metaResponse) {
+                return readApiJson(metaResponse, "配置读取失败").then(function (meta) {
+                  if (!metaResponse.ok || !meta.ok) {
+                    throw new Error((meta.error && meta.error.msg) || "配置读取失败");
+                  }
+                  configEditor.value = JSON.stringify({
+                    site_id: meta.data.site_id,
+                    config_version: meta.data.config_version,
+                    cameras: meta.data.camera_info,
+                    scenarios: meta.data.scenarios,
+                    signal_mode: meta.data.signal_mode
+                  }, null, 2);
+                  configMessage("已加载运行配置摘要", "ok");
+                });
+              });
+          }
+          configEditor.value = JSON.stringify(body.data.payload, null, 2);
+          configMessage("已加载草稿", "ok");
+        });
+      }).catch(function (error) {
+        configMessage(error.message || "配置读取失败", "bad");
+      });
+    loadConfigVersions();
+  }
+  $("config-load").addEventListener("click", loadConfigDraft);
+  $("config-save-draft").addEventListener("click", function () {
+    var payload;
+    try { payload = parseConfig(); }
+    catch (error) { configMessage("配置 JSON 格式错误", "bad"); return; }
+    configMessage("校验中");
+    fetch("/api/config/draft", {
+      method: "PUT", headers: requestHeaders(),
+      body: JSON.stringify({ payload: payload })
+    }).then(function (response) {
+      return readApiJson(response, "草稿保存失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "草稿保存失败");
+        }
+        configMessage("草稿校验通过", "ok");
+      });
+    }).catch(function (error) { configMessage(error.message || "草稿保存失败", "bad"); });
+  });
+  $("config-publish").addEventListener("click", function () {
+    var payload;
+    try { payload = parseConfig(); }
+    catch (error) { configMessage("配置 JSON 格式错误", "bad"); return; }
+    configMessage("发布中");
+    fetch("/api/config/publish", {
+      method: "POST", headers: requestHeaders(),
+      body: JSON.stringify({ payload: payload })
+    }).then(function (response) {
+      return readApiJson(response, "发布失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "发布失败");
+        }
+        configMessage("已发布 " + body.data.version, "ok");
+        loadConfigVersions(); refresh();
+      });
+    }).catch(function (error) { configMessage(error.message || "发布失败", "bad"); });
+  });
+  $("config-rollback").addEventListener("click", function () {
+    if (!selectedConfigVersion) { configMessage("请先选择版本", "bad"); return; }
+    configMessage("回滚中");
+    fetch("/api/config/rollback", {
+      method: "POST", headers: requestHeaders(),
+      body: JSON.stringify({ version: selectedConfigVersion })
+    }).then(function (response) {
+      return readApiJson(response, "回滚失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "回滚失败");
+        }
+        configMessage("已回滚到 " + body.data.version, "ok");
+        loadConfigVersions(); refresh();
+      });
+    }).catch(function (error) { configMessage(error.message || "回滚失败", "bad"); });
+  });
+  configVersions.addEventListener("click", function (event) {
+    var button = event.target.closest(".config-version");
+    if (button) selectedConfigVersion = button.getAttribute("data-version");
+  });
+
+  function eventDateFilterToIso(value, label) {
+    if (!value) return "";
+    var date = new Date(value);
+    if (!Number.isFinite(date.getTime())) {
+      throw new Error(label + "格式无效");
+    }
+    return date.toISOString().replace(/Z$/, "+00:00");
+  }
+
+  function applyEventFilters() {
+    try {
+      var filters = {
+        pointId: eventPointFilter.value.trim(),
+        scenario: eventScenarioFilter.value,
+        since: eventDateFilterToIso(eventSinceFilter.value, "开始时间"),
+        until: eventDateFilterToIso(eventUntilFilter.value, "结束时间"),
+        stage: eventStageFilter.value,
+        dispositionStatus: eventAckFilter.value
+      };
+      if (filters.since && filters.until &&
+          Date.parse(filters.since) > Date.parse(filters.until)) {
+        throw new Error("开始时间不能晚于结束时间");
+      }
+      appliedEventFilters = filters;
+    } catch (error) {
+      setEventStatus(error.message || "查询条件无效", "bad");
+      return;
+    }
+    eventPage = 1;
+    if (eventScopeActive && [
+      appliedEventFilters.pointId, appliedEventFilters.scenario,
+      appliedEventFilters.since, appliedEventFilters.until,
+      appliedEventFilters.stage, appliedEventFilters.dispositionStatus
+    ].some(Boolean)) {
+      eventScopeActive = false;
+      updateEventScopeButton();
+    }
+    setEventStatus("", "");
+    refreshEvents();
+  }
+
+  function resetEventFilters() {
+    eventPointFilter.value = "";
+    eventScenarioFilter.value = "";
+    eventSinceFilter.value = "";
+    eventUntilFilter.value = "";
+    eventStageFilter.value = "";
+    eventAckFilter.value = "";
+    appliedEventFilters = {
+      pointId: "", scenario: "", since: "", until: "", stage: "", dispositionStatus: ""
+    };
+    eventScopeActive = true;
+    eventPage = 1;
+    updateEventScopeButton();
+    setEventStatus("", "");
+    refreshEvents();
+  }
+
+  function refreshEvents() {
+    var headers = { "X-Token": token };
+    var params = ["page_size=" + eventPageSize, "page=" + eventPage];
+    if (eventScopeActive) params.push("active=1");
+    if (appliedEventFilters.pointId) {
+      params.push("point_id=" + encodeURIComponent(appliedEventFilters.pointId));
+    }
+    if (appliedEventFilters.scenario) {
+      params.push("scenario=" + encodeURIComponent(appliedEventFilters.scenario));
+    }
+    if (appliedEventFilters.since) {
+      params.push("since=" + encodeURIComponent(appliedEventFilters.since));
+    }
+    if (appliedEventFilters.until) {
+      params.push("until=" + encodeURIComponent(appliedEventFilters.until));
+    }
+    if (appliedEventFilters.stage) {
+      params.push("stage=" + encodeURIComponent(appliedEventFilters.stage));
+    }
+    if (appliedEventFilters.dispositionStatus) {
+      params.push("disposition_status=" +
+        encodeURIComponent(appliedEventFilters.dispositionStatus));
+    }
+    var query = "/api/events?" + params.join("&");
+    fetch(query, { headers: headers })
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        if (j.ok) {
+          var pages = Math.max(1, Math.ceil((Number(j.data.total) || 0) / eventPageSize));
+          if (eventPage > pages) {
+            eventPage = pages;
+            refreshEvents();
+            return;
+          }
+          renderEvents(j.data);
+          $("err").textContent = "";
+        }
+        else { $("err").textContent = "事件查询失败（令牌无效）"; }
+      })
+      .catch(function () { $("err").textContent = "事件查询失败，重试中"; });
+  }
+
+  function refresh() {
+    var headers = { "X-Token": token };
+    fetch("/api/health", { headers: headers })
+      .then(function (r) { return r.json(); })
+      .then(function (j) { if (j.ok) renderHealth(j.data); })
+      .catch(function () { $("err").textContent = "健康检查失败，重试中"; });
+    refreshEvents();
+    loadSourceMetadata();
+    if (configUiEnabled) {
+      fetch("/api/config", { headers: headers })
+        .then(function (r) { return r.json(); })
+        .then(function (j) { if (j.ok) renderMeta(j.data); })
+        .catch(function () {});
+    }
+    var d = new Date(), p = function (n) { return String(n).padStart(2, "0"); };
+    $("updated").textContent = "最近刷新 " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+  eventRows.addEventListener("click", function (event) {
+    var button = event.target.closest("[data-event-action]");
+    if (button) handleEventAction(button);
+  });
+  eventScopeToggle.addEventListener("click", toggleEventScope);
+  eventSearchForm.addEventListener("submit", function (event) {
+    event.preventDefault();
+    applyEventFilters();
+  });
+  eventReset.addEventListener("click", resetEventFilters);
+  eventPagePrev.addEventListener("click", function () {
+    if (eventPage > 1) { eventPage--; refreshEvents(); }
+  });
+  eventPageNext.addEventListener("click", function () {
+    eventPage++; refreshEvents();
+  });
+  $("evidence-close").addEventListener("click", closeEvidenceViewer);
+  evidenceViewer.addEventListener("click", function (event) {
+    if (event.target === evidenceViewer) closeEvidenceViewer();
+  });
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && !evidenceViewer.hidden) closeEvidenceViewer();
+  });
+  refresh();
+  setInterval(refresh, 2000);
+  if (new URLSearchParams(location.search).get("panel") === "model-image") {
+    setTimeout(function () {
+      if (modelImagePanel.hidden) toggleModelImagePanel();
+    }, 1000);
+  }
+  if (configUiEnabled && new URLSearchParams(location.search).get("panel") === "config") {
+    setTimeout(function () {
+      if (configPanel.hidden) toggleConfigPanel();
+    }, 1000);
+  }
+  if (new URLSearchParams(location.search).get("panel") === "source") {
+    setTimeout(function () {
+      if (!sourceEditorActive) toggleSourceEditor();
+    }, 700);
+  }
+})();
+</script>
+</body>
+</html>

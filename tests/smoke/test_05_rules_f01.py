@@ -48,7 +48,8 @@ def main() -> None:
     assert abs(t_new - 2.0) < 0.11, f"预警触发过早/过晚: {t_new}"
     assert abs(t_esc - 6.0) < 0.11, f"升级触发异常: {t_esc}"
     assert abs(t_rec - 10.0) < 0.11, f"恢复触发异常: {t_rec}"
-    assert all(h.payload["key"] == "F01:人员聚集区" for h in hits), "关联键必须稳定"
+    assert all(h.payload["key"] == "F01:watch:人员聚集区" for h in hits), \
+        f"关联键必须稳定: {[h.payload['key'] for h in hits]}"
     assert hits[0].severity is Severity.WARN
     assert hits[1].severity is Severity.CRITICAL
     assert hits[2].payload["peak"] == 9, f"峰值应 9，实际 {hits[2].payload['peak']}"
@@ -74,6 +75,20 @@ def main() -> None:
     for step in range(61, 70):           # 恢复后 1 秒内立即又聚集
         cool_hits.extend(rule3.update(step / FPS, crowd(9, step / FPS)))
     assert not [h for h in cool_hits if h.kind == "event_new"], "冷却期内不应重新触发"
+
+    # 区域外无人：连续超过恢复时间不产生任何事件，活动状态应已恢复
+    rule4 = build_rule(f01)
+    rule4.update(0.0, crowd(7, 0.0))
+    for step in range(1, 61):
+        rule4.update(step / FPS, crowd(7, step / FPS))
+    assert rule4.core.phase.name != "IDLE"
+    empty_hits = []
+    for step in range(61, 500):
+        ts = step / FPS
+        empty_hits.extend(rule4.update(ts, []))
+    assert [h.kind for h in empty_hits] == ["event_recover"], (
+        f"无人区域只应产生一次恢复事件: {empty_hits}")
+    assert rule4.core.phase.name == "IDLE", "无人区域应已完成恢复"
 
     print("rules f01 ok")
 

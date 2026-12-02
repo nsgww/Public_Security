@@ -5,7 +5,9 @@
 """
 from __future__ import annotations
 
+import queue
 import subprocess
+import threading
 import time
 
 import numpy as np
@@ -41,12 +43,24 @@ class FileReplaySource(FrameSource):
         self.loop = loop
         self.width, self.height = self.req_width, self.req_height
         self._proc: subprocess.Popen | None = None
-        self._seq = 0
         self._t0 = 0.0
         self._state = "init"
         self._read_times: list[float] = []
+        self._frame_sink = None
+        self._reader: threading.Thread | None = None
+        self._q: queue.Queue = queue.Queue(maxsize=1)
+        self._stop = threading.Event()
+        self._eof = threading.Event()
+        self._seq = 0
+        self._dropped = 0
+        self.can_retry = bool(loop)
+
+    def set_frame_sink(self, callback) -> None:
+        """Register a low-latency raw-frame consumer for live preview."""
+        self._frame_sink = callback
 
     def open(self) -> None:
+        self._stop.clear()
         pw, ph, pfps = _probe(self.uri)
         self.width = self.req_width or pw
         self.height = self.req_height or ph
@@ -58,36 +72,105 @@ class FileReplaySource(FrameSource):
               f"{self.width}x{self.height} @ {self.fps:g}fps")
 
     def _spawn(self) -> None:
-        cmd = ["ffmpeg", "-nostdin", "-v", "error", "-re", "-i", self.uri]
+        if self._stop.is_set():
+            return
+        self._eof.clear()
+        self._q = queue.Queue(maxsize=1)
+        cmd = [
+            "ffmpeg", "-nostdin", "-v", "error", "-re", "-i", self.uri,
+        ]
         vf = [f"fps={self.fps:g}"]
         if self.width and self.height:
             vf.append(f"scale={self.width}:{self.height}")
         cmd += ["-vf", ",".join(vf), "-an", "-f", "rawvideo",
                 "-pix_fmt", "rgb24", "-"]
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL)
         self._t0 = time.time()
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, bufsize=0)
+        self._reader = threading.Thread(
+            target=self._reader_loop, args=(self._proc, self._q),
+            daemon=True, name=f"file-{self.source_id}")
+        self._reader.start()
         self._seq = 0
+        self._state = "ok"
+
+    def _reader_loop(self, proc: subprocess.Popen,
+                     q: queue.Queue) -> None:
+        n = self.width * self.height * 3
+        frame = bytearray()
+        while not self._stop.is_set():
+            remain = n - len(frame)
+            try:
+                chunk = (proc.stdout.read(remain)
+                         if proc.stdout is not None and remain > 0 else b"")
+            except (OSError, ValueError):
+                chunk = b""
+            if not chunk:
+                break
+            frame.extend(chunk)
+            if len(frame) != n:
+                continue
+            data = bytes(frame)
+            frame.clear()
+            seq = self._seq
+            self._seq += 1
+            if self._frame_sink is not None:
+                try:
+                    self._frame_sink(data, self.width, self.height)
+                except Exception:
+                    pass
+            self._publish(q, (data, seq, self._t0 + seq / self.fps))
+        self._eof.set()
+
+    def _publish(self, q: queue.Queue, item) -> None:
+        while not self._stop.is_set():
+            try:
+                q.put_nowait(item)
+                return
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    self._dropped += 1
+                except queue.Empty:
+                    pass
 
     def read(self) -> Frame | None:
-        if self._proc is None or self._proc.stdout is None:
+        if self._stop.is_set():
             return None
-        n = self.width * self.height * 3
-        data = self._proc.stdout.read(n)
-        if len(data) < n:
-            if self.loop:
-                self.close()
-                self._spawn()
-                return self.read()
+        if self._proc is None:
+            self._spawn()
+            if self._proc is None:
+                self._state = "error"
+                return None
+        deadline = time.monotonic() + 15.0
+        while not self._stop.is_set():
+            try:
+                data, seq, ts = self._q.get(timeout=0.25)
+                break
+            except queue.Empty:
+                if self._eof.is_set() or (
+                        self._proc is not None
+                        and self._proc.poll() is not None):
+                    self._close_proc()
+                    if self.loop:
+                        self._spawn()
+                    else:
+                        self._state = "exhausted"
+                    return None
+                if time.monotonic() >= deadline:
+                    self._close_proc()
+                    self._state = "error"
+                    return None
+        else:
+            return None
+        if not data:
             self._state = "exhausted"
             return None
-        ts = self._t0 + self._seq / self.fps
-        frame = Frame(seq=self._seq, ts=ts, mono=ts - self._t0,
+        frame = Frame(seq=seq, ts=ts, mono=max(0.0, ts - self._t0),
                       image=np.frombuffer(data, dtype=np.uint8).reshape(
                           self.height, self.width, 3),
                       source_id=self.source_id, width=self.width,
                       height=self.height)
-        self._seq += 1
         now = time.monotonic()
         self._read_times = [t for t in self._read_times if now - t <= 5.0]
         self._read_times.append(now)
@@ -99,12 +182,20 @@ class FileReplaySource(FrameSource):
             span = self._read_times[-1] - self._read_times[0]
             fps = round((len(self._read_times) - 1) / span, 2) if span > 0 else 0.0
         return {"camera_id": self.source_id, "state": self._state,
-                "fps": fps or float(self.fps), "measured_fps": fps}
+                "fps": fps or float(self.fps), "measured_fps": fps,
+                "dropped_frames": self._dropped}
 
     def close(self) -> None:
+        self._stop.set()
+        self._close_proc()
+
+    def _close_proc(self) -> None:
         if self._proc is not None:
             try:
                 self._proc.kill()
             except OSError:
                 pass
             self._proc = None
+        if self._reader is not None:
+            self._reader.join(timeout=1.0)
+            self._reader = None

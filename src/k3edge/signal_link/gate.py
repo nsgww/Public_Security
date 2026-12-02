@@ -79,7 +79,9 @@ class SignalGate:
                     prev.reason = "superseded"
                     self._records[prev_id]["receipt"] = self._receipt(prev, "cancelled", "superseded")
                     self._log("cancel", request_id=prev_id, reason="superseded")
-            self.sims[req.junction_id].request(req.approach_id)
+            # 学校黄闪是保持到时段结束的模式需求，不参与一次相位服务。
+            if req.type != "school_warning":
+                self.sims[req.junction_id].request(req.approach_id)
             req.state = SignalRequestState.ACCEPTED
             receipt = self._receipt(req, "accepted", "")
             self._active[key] = req.request_id
@@ -123,6 +125,8 @@ class SignalGate:
             if rec is None or rec["req"].state is not SignalRequestState.ACCEPTED:
                 continue
             req = rec["req"]
+            if req.type == "school_warning":
+                continue
             sim = self.sims.get(req.junction_id)
             if sim is not None and req.approach_id in sim.serving():
                 req.state = SignalRequestState.SERVED
@@ -134,11 +138,21 @@ class SignalGate:
         """独立回读通道。off/shadow 无相位可读。"""
         jid = junction_id or next(iter(self.junctions), None)
         sim = self.sims.get(jid) if jid else None
+        warning = False
+        for key, rid in self._active.items():
+            if not key.startswith(f"{jid}:"):
+                continue
+            rec = self._records.get(rid)
+            if (rec is not None and rec["req"].type == "school_warning"
+                    and rec["req"].state is SignalRequestState.ACCEPTED):
+                warning = True
+                break
         return {
             "mode": self.mode,
             "junction_id": jid,
             "phase": sim.phase_name if sim else None,
             "sub_state": sim.state()["sub_state"] if sim else None,
+            "warning_mode": "active" if warning else "off",
             "fault": None,
             "source_ts": iso_from_ts(time.time()),
         }

@@ -1,10 +1,12 @@
-"""YOLOv8 ONNX 检测器（K3 板端，CPU EP）。
+"""YOLOv8 ONNX 检测器（K3 板端，优先 SpaceMIT EP）。
 
 适用模型：/var/lib/models/yolov8n.q.onnx（输入 1×3×640×640 float32、RGB、0-1，
 输出 boxes [1,4,8400] + scores [1,80,8400]，标准 YOLOv8 头）。
 边界：预处理/后处理与模型绑定，换模型须同时核对输入尺寸、输出布局与类别表。
 """
 from __future__ import annotations
+
+from pathlib import Path
 
 import numpy as np
 
@@ -19,6 +21,47 @@ COCO_TO_OBJ = {
     5: ObjClass.VEHICLE,
     7: ObjClass.VEHICLE,
 }
+
+
+def _raw_yolo_arrays(outputs) -> tuple[np.ndarray, np.ndarray]:
+    """Normalize common YOLOv8 export layouts to boxes and class scores."""
+    if len(outputs) >= 2:
+        boxes = np.asarray(outputs[0])
+        scores = np.asarray(outputs[1])
+        boxes = boxes[0] if boxes.ndim == 3 else boxes
+        scores = scores[0] if scores.ndim == 3 else scores
+        if boxes.shape[0] == 4 and boxes.shape[1] != 4:
+            boxes = boxes.T
+        if scores.ndim == 1:
+            scores = scores[:, None]
+        if scores.shape[0] == 1 and scores.shape[1] > 1:
+            scores = scores.T
+        elif scores.shape[0] == 80 and scores.shape[1] != 80:
+            scores = scores.T
+        return boxes[:, :4], scores[:, -80:]
+
+    if not outputs:
+        raise ValueError("ONNX 模型没有输出")
+    raw = np.asarray(outputs[0])
+    if raw.ndim == 3:
+        raw = raw[0]
+    if raw.ndim != 2:
+        raise ValueError(f"不支持的 YOLO 输出维度: {raw.shape}")
+    rows, cols = raw.shape
+    if rows in (84, 85) and cols > 6:
+        raw = raw.T
+        rows, cols = raw.shape
+    if cols == 85:
+        boxes = raw[:, :4]
+        scores = raw[:, 5:] * raw[:, 4:5]
+    elif cols >= 5:
+        boxes = raw[:, :4]
+        scores = raw[:, 4:]
+    else:
+        raise ValueError(f"无法解析 YOLO 输出形状: {raw.shape}")
+    if scores.shape[1] > 80:
+        scores = scores[:, :80]
+    return boxes, scores
 
 
 def _resize_bilinear(img: np.ndarray, new_w: int, new_h: int) -> np.ndarray:
@@ -58,23 +101,47 @@ def _nms(boxes: np.ndarray, scores: np.ndarray, iou_thresh: float) -> list[int]:
 
 
 class OnnxYoloDetector:
-    model_version = "yolov8n-q-onnx"
 
     def __init__(self, model_path: str, input_size: int = 640,
-                 conf: float = 0.25, iou: float = 0.45, threads: int = 8):
+                 conf: float = 0.25, iou: float = 0.45, threads: int = 8,
+                 use_spacemit_ep: bool = True):
         import onnxruntime as ort
 
         so = ort.SessionOptions()
         so.log_severity_level = 3
         so.intra_op_num_threads = int(threads)
         so.inter_op_num_threads = 1
-        self.session = ort.InferenceSession(
-            model_path, sess_options=so, providers=["CPUExecutionProvider"])
+        provider_order = ["SpaceMITExecutionProvider", "CPUExecutionProvider"]
+        session = None
+        ep_error = None
+        if use_spacemit_ep:
+            try:
+                import spacemit_ort  # registers SpaceMITExecutionProvider
+                del spacemit_ort
+                session = ort.InferenceSession(
+                    model_path, sess_options=so, providers=provider_order)
+                if "SpaceMITExecutionProvider" not in session.get_providers():
+                    session = None
+                    ep_error = "SpaceMITExecutionProvider_not_active"
+            except Exception as exc:
+                session = None
+                ep_error = f"{type(exc).__name__}: {exc}"
+        if session is None:
+            session = ort.InferenceSession(
+                model_path, sess_options=so,
+                providers=["CPUExecutionProvider"])
+        self.session = session
         self.input_name = self.session.get_inputs()[0].name
         self.input_size = int(input_size)
         self.conf = float(conf)
         self.iou = float(iou)
         self.model_path = model_path
+        self.model_version = Path(model_path).name.lower()
+        self.execution_provider = self.session.get_providers()[0]
+        self.ep_error = ep_error
+        self.output_shapes = [
+            list(output.shape) for output in self.session.get_outputs()
+        ]
 
     def _letterbox(self, image: np.ndarray) -> tuple[np.ndarray, float, int, int]:
         h, w = image.shape[:2]
@@ -98,17 +165,20 @@ class OnnxYoloDetector:
         blob = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None],
                                     dtype=np.float32) / 255.0
         outs = self.session.run(None, {self.input_name: blob})
-        boxes_xywh = outs[0][0].T          # (8400, 4)
-        cls_scores = outs[1][0].T          # (8400, 80)
+        boxes_xywh, cls_scores = _raw_yolo_arrays(outs)
         cls_ids = cls_scores.argmax(axis=1)
         confs = cls_scores[np.arange(cls_ids.shape[0]), cls_ids]
-        valid_cls = np.isin(cls_ids, list(COCO_TO_OBJ))
+        single_class = cls_scores.shape[1] == 1
+        valid_cls = (np.ones_like(cls_ids, dtype=bool) if single_class
+                     else np.isin(cls_ids, list(COCO_TO_OBJ)))
         mask = (confs >= self.conf) & valid_cls
         if not mask.any():
             return []
         xywh = boxes_xywh[mask]
         confs = confs[mask]
         cls_ids = cls_ids[mask]
+        if single_class:
+            cls_ids = np.zeros_like(cls_ids)
         boxes = np.empty_like(xywh)
         boxes[:, 0] = xywh[:, 0] - xywh[:, 2] / 2
         boxes[:, 1] = xywh[:, 1] - xywh[:, 3] / 2

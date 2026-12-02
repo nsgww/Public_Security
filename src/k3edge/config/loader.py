@@ -8,11 +8,13 @@ from __future__ import annotations
 import yaml
 
 from .models import CameraCfg, ScenarioCfg, SiteCfg, ZoneCfg
+from .model_overrides import apply_model_overrides, load_model_overrides
 from .sources import apply_source_overrides, load_source_overrides
+from .thresholds import apply_threshold_overrides, load_threshold_overrides
 from .zones import apply_zone_overrides, load_zone_overrides
 
 KNOWN_SCENARIOS = {"F01", "F02", "F03", "F04"}
-KNOWN_SOURCES = {"synthetic", "file", "rtsp"}
+KNOWN_SOURCES = {"synthetic", "file", "rtsp", "none"}
 KNOWN_ZONE_KINDS = {"polygon", "rect", "line", "band"}
 
 
@@ -52,6 +54,8 @@ def load_site(path: str, apply_overrides: bool = True) -> SiteCfg:
         try:
             apply_source_overrides(raw, load_source_overrides(path))
             apply_zone_overrides(raw, load_zone_overrides(path))
+            apply_model_overrides(raw, load_model_overrides(path))
+            apply_threshold_overrides(raw, load_threshold_overrides(path))
         except ValueError as exc:
             raise ConfigError(str(exc)) from exc
 
@@ -115,5 +119,6 @@ def load_site(path: str, apply_overrides: bool = True) -> SiteCfg:
         models=dict(raw.get("models", {}) or {}),
         signal=dict(raw.get("signal", {}) or {}),
         notify=dict(raw.get("notify", {}) or {}),
+        evidence=dict(raw.get("evidence", {}) or {}),
         tokens=dict(raw.get("tokens", {}) or {}),
     )

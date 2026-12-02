@@ -38,13 +38,44 @@ def main() -> None:
             assert mark in html, f"页面缺少区块: {mark}"
         assert "实时画面" in html
         assert "/api/preview/stream" in html
+        assert 'id="detection-canvas"' in html
+        assert 'id="detection-toggle"' in html
+        assert "/api/detections?camera_id=" in html
+        assert "drawDetectionCanvas" in html
+        assert "loadDetections" in html
         assert "区域标定" in html
         assert "zone-canvas" in html
+        assert 'id="zone-area"' not in html
         assert "/api/zones" in html
         assert "scene-switch" in html
         assert "video-hud" in html
-        assert "RTSP 接入" in html
+        assert "视频接入" in html
+        assert "source-type" in html
+        assert "source-file" in html
+        assert "/api/sources/upload" in html
         assert "source-toolbar" in html
+        assert 'id="source-disconnect"' in html
+        assert '<option value="none">未接入</option>' not in html
+        assert 'source: "none"' in html
+        assert "disconnectSource" in html
+        assert "recoverStalledPreview" in html
+        assert "RTCPeerConnection" not in html
+        assert "startWebRtcPreview" not in html
+        assert "duty 只读令牌" not in html
+        assert 'id="model-image-toggle"' in html
+        assert 'id="threshold-warn-s"' in html
+        assert 'id="threshold-queue-escalate-s"' in html
+        assert 'id="event-scope-toggle"' in html
+        assert "/api/events?page_size=8&active=1" in html
+        assert 'id="model-select"' in html
+        assert 'id="image-detect-file"' in html
+        assert "/api/detect/image" in html
+        assert "配置管理" in html
+        assert "config-editor" in html
+        assert 'id="config-toggle"' in html
+        assert 'hidden>系统配置</button>' in html
+        assert 'id="config-panel" hidden' in html
+        assert "configUiEnabled" in html
         req = urllib.request.Request(f"{base}/api/health")
         with urllib.request.urlopen(req, timeout=5) as resp:
             body = json.loads(resp.read().decode())

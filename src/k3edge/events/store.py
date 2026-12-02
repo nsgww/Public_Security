@@ -25,7 +25,7 @@ CREATE INDEX IF NOT EXISTS idx_events_time ON events(event_time);
 CREATE INDEX IF NOT EXISTS idx_events_scenario ON events(scenario);
 """
 
-_OPEN_STAGES = (EventStage.NEW.value, EventStage.ESCALATED.value, EventStage.RECOVERED.value)
+_OPEN_STAGES = (EventStage.NEW.value, EventStage.ESCALATED.value)
 
 
 class EventStore:
@@ -70,7 +70,8 @@ class EventStore:
 
     def query(self, site_id: str = "", scenario: str = "", stage: str = "",
               since: str = "", until: str = "",
-              page: int = 1, page_size: int = 50) -> tuple[list[Event], int]:
+              page: int = 1, page_size: int = 50,
+              active: bool = False) -> tuple[list[Event], int]:
         where, args = [], []
         if site_id:
             where.append("site_id=?")
@@ -87,19 +88,45 @@ class EventStore:
         if until:
             where.append("event_time<=?")
             args.append(until)
+        if active:
+            where.append(
+                f"stage IN ({','.join('?' for _ in _OPEN_STAGES)})")
+            args.extend(_OPEN_STAGES)
         clause = (" WHERE " + " AND ".join(where)) if where else ""
         with self._lock:
             total = self._conn.execute(
                 f"SELECT COUNT(*) FROM events{clause}", args).fetchone()[0]
             rows = self._conn.execute(
-                f"SELECT * FROM events{clause} ORDER BY event_time DESC LIMIT ? OFFSET ?",
+                f"SELECT * FROM events{clause} "
+                "ORDER BY COALESCE(json_extract(detail, '$.last_ts'), "
+                "event_time) DESC LIMIT ? OFFSET ?",
                 args + [page_size, (page - 1) * page_size]).fetchall()
         return [self._row_to_event(r) for r in rows], total
 
+    def open_events(self, scenario: str = "", camera_id: str = "") -> list[Event]:
+        placeholders = ",".join("?" for _ in _OPEN_STAGES)
+        where = [f"stage IN ({placeholders})"]
+        args: list = list(_OPEN_STAGES)
+        if scenario:
+            where.append("scenario=?")
+            args.append(scenario)
+        if camera_id:
+            where.append("camera_id=?")
+            args.append(camera_id)
+        clause = " WHERE " + " AND ".join(where)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM events{clause} "
+                "ORDER BY COALESCE(json_extract(detail, '$.last_ts'), "
+                "event_time) DESC", args).fetchall()
+        return [self._row_to_event(row) for row in rows]
+
     def count_open(self) -> int:
         with self._lock:
+            placeholders = ",".join("?" for _ in _OPEN_STAGES)
             return self._conn.execute(
-                "SELECT COUNT(*) FROM events WHERE stage IN (?,?,?)",
+                f"SELECT COUNT(*) FROM events "
+                f"WHERE stage IN ({placeholders})",
                 _OPEN_STAGES).fetchone()[0]
 
     def close(self) -> None:

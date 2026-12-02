@@ -1,0 +1,34 @@
+# 真实场景检测回放：单路 MP4 -> YOLO -> 检测框叠加 -> MJPEG WebUI。
+# 可用 --video 覆盖样片路径，不在本配置中绑定具体业务规则。
+
+site_id: detect-replay-01
+config_version: detect-replay-v1
+
+tokens:
+  admin: demo-admin-token
+  config: demo-config-token
+  duty: demo-duty-token
+  traffic: demo-traffic-token
+
+cameras:
+  - {camera_id: cam-scene, source: file,
+     uri: /usr/share/yolo-demo/2.mp4, width: 960, height: 540, fps: 4}
+
+scenarios: []
+
+models:
+  detector:
+    backend: onnx
+    path: /opt/Public_Security/models/best/best.q.onnx
+    input_size: 640
+    threads: 8
+    conf: 0.25
+    iou: 0.45
+
+signal:
+  mode: "off"
+  junctions: {}
+
+notify:
+  webhook_url: ""
+  timeout_s: 2

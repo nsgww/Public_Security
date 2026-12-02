@@ -38,7 +38,9 @@ const { chromium } = loadPlaywright();
     null, { timeout: 15000 });
   const metrics = await page.evaluate(() => ({
     scene: document.getElementById("source-scene").textContent,
+    sourceType: document.getElementById("source-type").value,
     source: document.getElementById("source-uri").value,
+    filePath: document.getElementById("source-path").value,
     placeholder: document.getElementById("source-uri").placeholder,
     status: document.getElementById("source-status").textContent,
     tokenClass: document.getElementById("token").className,
@@ -48,7 +50,7 @@ const { chromium } = loadPlaywright();
   await browser.close();
   if (errors.length) throw new Error(errors.join("\n"));
   if (!metrics.scene.includes("护学让行") ||
-      metrics.placeholder !== "当前为 synthetic，输入 RTSP 地址" ||
+      metrics.sourceType !== "rtsp" ||
       metrics.status !== "未接入" ||
       metrics.tokenClass !== "token admin") {
     throw new Error(JSON.stringify(metrics));

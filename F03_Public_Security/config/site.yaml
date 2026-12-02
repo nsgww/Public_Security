@@ -1,0 +1,84 @@
+site_id: f03-school
+config_version: f03-standalone-v1
+
+tokens:
+  admin: demo-admin-token
+  config: demo-config-token
+  duty: demo-duty-token
+  traffic: demo-traffic-token
+
+cameras:
+  - {camera_id: cam-f03, source: rtsp,
+     uri: rtsp://USER:PASSWORD@CAMERA_IP:554/Streaming/Channels/103,
+     width: 704, height: 576, fps: 10}
+
+scenarios:
+  - scenario: F03
+    camera_id: cam-f03
+    rule_version: f03-standalone-v1
+    zones:
+      - {zone_id: 候行区, kind: polygon, points: [[0.1, 0.6], [0.3, 0.6], [0.3, 0.9], [0.1, 0.9]], attrs: {label: 候行区, category: waiting}}
+      - {zone_id: 斑马线, kind: polygon, points: [[0.35, 0.4], [0.65, 0.4], [0.65, 0.7], [0.35, 0.7]], attrs: {label: 斑马线, category: zebra}}
+      - {zone_id: 东侧进口, kind: polygon, points: [[0.30, 0.30], [0.68, 0.30], [0.68, 0.75], [0.30, 0.75]], attrs: {label: 东侧进口, category: vehicle_lane, lane_id: east, direction: right}}
+      - {zone_id: 东侧停止线, kind: line, points: [[0.68, 0.30], [0.68, 0.75]], attrs: {label: 东侧停止线, category: stop_line, lane_id: east, direction: right}}
+      - {zone_id: 东侧冲突区, kind: polygon, points: [[0.42, 0.40], [0.65, 0.40], [0.65, 0.70], [0.42, 0.70]], attrs: {label: 东侧冲突区, category: conflict, lane_id: east}}
+      - {zone_id: 西侧进口, kind: polygon, points: [[0.66, 0.30], [0.95, 0.30], [0.95, 0.75], [0.66, 0.75]], attrs: {label: 西侧进口, category: vehicle_lane, lane_id: west, direction: left}}
+      - {zone_id: 西侧停止线, kind: line, points: [[0.66, 0.30], [0.66, 0.75]], attrs: {label: 西侧停止线, category: stop_line, lane_id: west, direction: left}}
+      - {zone_id: 西侧冲突区, kind: polygon, points: [[0.35, 0.40], [0.58, 0.40], [0.58, 0.70], [0.35, 0.70]], attrs: {label: 西侧冲突区, category: conflict, lane_id: west}}
+      - {zone_id: 右侧遮挡区, kind: polygon, points: [[0.85, 0.55], [1.0, 0.55], [1.0, 1.0], [0.85, 1.0]], attrs: {label: 遮挡区, category: occlusion}}
+    params:
+      junction_id: jct-school
+      approach_id: ped
+      warning_approach_id: school_warning
+      req_n: 1
+      req_s: 2
+      esc_n: 5
+      esc_s: 3
+      ttl_ms: 15000
+      yield_min_speed: 0.015
+      queue_speed: 0.005
+      jitter_threshold: 0.45
+      min_confidence: 0.35
+      calendar:
+        timezone: Asia/Shanghai
+        workdays: [1, 2, 3, 4, 5]
+        holidays: ["2027-01-01"]
+        temporary_school_days: []
+        periods:
+          - {name: school_open, start: "07:00", end: "18:00", crossing: true, warning: false}
+          - {name: dismissal, start: "16:30", end: "18:00", crossing: true, warning: true}
+
+models:
+  detector:
+    backend: onnx
+    path: /opt/Public_Security/F03_Public_Security/models/yolov8n.q.onnx
+    input_size: 640
+    threads: 8
+    conf: 0.25
+    iou: 0.45
+  pose:
+    path: /var/lib/models/rtmpose-t/end2end.onnx
+    threads: 8
+  vlm:
+    gguf: /var/lib/models/vlm/Qwen3VL/Qwen3VL-4B-Instruct-Q4_K_M.gguf
+    mmproj: /var/lib/models/vlm/Qwen3VL/mmproj-Qwen3VL-4B-Instruct-F16.gguf
+
+signal:
+  mode: "sim"
+  junctions:
+    jct-school:
+      approaches: [ped, vehicle, school_warning]
+      phases:
+        P_veh: {approaches: [vehicle], min_green: 4, max_green: 10}
+        P_ped: {approaches: [ped], min_green: 3, max_green: 8}
+        P_warn: {approaches: [school_warning], min_green: 1, max_green: 3}
+      yellow_s: 1.0
+      all_red_s: 0.5
+
+notify:
+  webhook_url: ""
+  timeout_s: 2
+
+evidence:
+  pre_s: 10
+  post_s: 20

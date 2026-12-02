@@ -19,19 +19,25 @@ warnings.filterwarnings("ignore")
 
 import paramiko  # noqa: E402
 
-HOST = os.environ.get("K3_HOST", "192.168.1.86")
+HOST = os.environ.get("K3_HOST", "192.168.1.179")
 USER = os.environ.get("K3_USER", "bianbu")
-PASS = os.environ.get("K3_PASS", "bianbu")
+PASS = os.environ.get("K3_PASS")
 ROOT = os.environ.get("K3_ROOT", "/opt/Public_Security")
 
 # deploy 动作默认同步的目录/文件(相对本地仓库根)
-DEPLOY_PATHS = ["src", "config", "scripts", "tests", "docs", "README.md"]
+DEPLOY_PATHS = ["src", "config", "scripts", "tests", "docs", "tools",
+                "F01_Public_Security", "F02_Public_Security",
+                "F03_Public_Security", "F04_Public_Security", "deploy",
+                "README.md"]
 
 
 def connect() -> paramiko.SSHClient:
     c = paramiko.SSHClient()
     c.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-    c.connect(HOST, username=USER, password=PASS, timeout=10)
+    options = {"username": USER, "timeout": 10}
+    if PASS:
+        options["password"] = PASS
+    c.connect(HOST, **options)
     return c
 
 

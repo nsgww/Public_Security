@@ -1,5 +1,5 @@
 #!/bin/bash
-echo bianbu | sudo -S chown -R bianbu:bianbu /opt/Public_Security 2>/dev/null
+sudo chown -R bianbu:bianbu /opt/Public_Security
 ls -ld /opt/Public_Security
 pip3 --version 2>&1 | head -1
 python3 -c 'import cv2; print("cv2", cv2.__version__)' 2>&1 | tail -1

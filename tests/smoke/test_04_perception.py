@@ -2,12 +2,15 @@
 import sys
 from pathlib import Path
 
+import numpy as np
+
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from k3edge.domain import ObjClass  # noqa: E402
 from k3edge.ingestion.synthetic import SyntheticSource  # noqa: E402
 from k3edge.perception.detector import BlobDetector  # noqa: E402
+from k3edge.perception.onnx_yolo import _raw_yolo_arrays  # noqa: E402
 from k3edge.perception.tracker import CentroidTracker  # noqa: E402
 
 
@@ -23,6 +26,33 @@ def _frames(scene: str, upto: int, w: int = 640, h: int = 360):
 
 
 def main() -> None:
+    single = np.zeros((1, 84, 10), dtype=np.float32)
+    single[0, 0, 0] = 320
+    single[0, 1, 0] = 240
+    single[0, 2, 0] = 40
+    single[0, 3, 0] = 80
+    single[0, 4, 0] = 0.9
+    boxes, scores = _raw_yolo_arrays([single])
+    assert boxes.shape == (10, 4), boxes.shape
+    assert scores.shape == (10, 80), scores.shape
+    assert abs(float(scores[0, 0]) - 0.9) < 1e-6, scores[0, 0]
+
+    boxes, scores = _raw_yolo_arrays([
+        np.zeros((1, 4, 10), dtype=np.float32),
+        single[:, 4:, :],
+    ])
+    assert boxes.shape == (10, 4), boxes.shape
+    assert scores.shape == (10, 80), scores.shape
+    assert abs(float(scores[0, 0]) - 0.9) < 1e-6, scores[0, 0]
+
+    human_scores = np.zeros((1, 1, 10), dtype=np.float32)
+    human_scores[0, 0, 0] = 0.82
+    boxes, scores = _raw_yolo_arrays([
+        np.zeros((1, 4, 10), dtype=np.float32), human_scores])
+    assert boxes.shape == (10, 4), boxes.shape
+    assert scores.shape == (10, 1), scores.shape
+    assert abs(float(scores[0, 0]) - 0.82) < 1e-6, scores[0, 0]
+
     det = BlobDetector()
 
     # 检测数量：f01 在 t=5s 时 10 名行人全部在场

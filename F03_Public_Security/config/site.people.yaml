@@ -1,0 +1,43 @@
+# 高空俯拍广场人员聚集回放：YOLOv8n -> 轨迹 -> F01 规则。
+
+site_id: people-square-01
+config_version: people-square-v1
+
+tokens:
+  admin: demo-admin-token
+  config: demo-config-token
+  duty: demo-duty-token
+  traffic: demo-traffic-token
+
+cameras:
+  - {camera_id: cam-people, source: file,
+     uri: /opt/Public_Security/data/uploads/videos/people.mp4,
+     width: 768, height: 1364, fps: 4}
+
+scenarios:
+  - scenario: F01
+    camera_id: cam-people
+    rule_version: f01-people-v1
+    zones:
+      - {zone_id: 人员聚集区, kind: rect,
+         points: [[0.05, 0.12], [0.95, 0.12], [0.95, 0.88], [0.05, 0.88]],
+         attrs: {label: 全场监测区, category: watch}}
+    params: {warn_n: 20, warn_s: 1, esc_n: 30, esc_s: 1,
+             rec_n: 15, rec_s: 1, cooldown_s: 1}
+
+models:
+  detector:
+    backend: onnx
+    path: /app/lg-store/database/models/runtime/cv-action/yolo11s-seg/yolo11s-seg/yolo11s-seg_trunc.q.onnx
+    input_size: 640
+    threads: 8
+    conf: 0.15
+    iou: 0.35
+
+signal:
+  mode: "off"
+  junctions: {}
+
+notify:
+  webhook_url: ""
+  timeout_s: 2

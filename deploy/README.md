@@ -1,0 +1,58 @@
+# 板端 systemd 开机自启
+
+为 F01 / F02 / F03 提供 systemd 模板单元，开机自动拉起并在异常退出后重试。
+服务进程以 `bianbu` 用户运行。
+
+## 安装
+
+先把代码同步到板端（`python tools/board.py deploy`），再执行：
+
+```bash
+cd /opt/Public_Security
+sudo bash deploy/install_services.sh
+```
+
+脚本会：
+
+1. 停掉 `start.sh bg` 留下的旧进程，避免端口占用；
+2. 安装 `/etc/systemd/system/public-security@.service`；
+3. 对 F01/F02/F03 执行 `systemctl enable --now`；
+4. 轮询 `/api/health`，逐个打印 `OK/FAIL`。
+
+只想注册自启、不立即启动：
+
+```bash
+sudo bash deploy/install_services.sh install --no-start
+```
+
+## 常用命令
+
+```bash
+sudo bash deploy/install_services.sh status
+sudo bash deploy/install_services.sh restart
+sudo bash deploy/install_services.sh uninstall
+
+systemctl status public-security@F01
+journalctl -u public-security@F01 -f
+```
+
+## 端口与日志
+
+| 实例 | 端口 | 日志 |
+| --- | --- | --- |
+| `public-security@F01` | 18101 | `journalctl -u public-security@F01` |
+| `public-security@F02` | 18102 | `journalctl -u public-security@F02` |
+| `public-security@F03` | 18103 | `journalctl -u public-security@F03` |
+
+输出统一进 journal，按 `SyslogIdentifier=public-security-<实例>` 区分。
+
+## 参数覆盖
+
+复制 `deploy/service.env.example` 为 `deploy/F01.env` 等文件即可覆盖
+`K3_PREVIEW_FPS`、`K3_PREVIEW_MAX_HEIGHT`、`K3_RTSP_URL` 等变量。
+
+## 说明
+
+- 单元是模板形式，F04 也可直接 `systemctl enable --now public-security@F04`。
+- 服务以 `bianbu` 运行，`start.sh` 会拒绝 root，这是刻意保留的约束。
+- 修改单元后需 `systemctl daemon-reload`，`install_services.sh` 已包含。

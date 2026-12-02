@@ -3,6 +3,10 @@
 契约与快照一致：落盘后返回 (path, sha256)，由调用方写入事件 detail。
 边界：编码在独立线程串行执行，不阻塞实时链路；ffmpeg 缺失或编码失败时静默降级，
 快照证据仍然有效（断流或存储不足时标记缺失，不补造证据）。
+
+窗口：默认触发前 pre_s 秒 + 触发后 post_s 秒（需求：前 10s / 后 20s）。
+提交任务时若缓存尚未覆盖完整后窗，会在工作线程内等待后续帧推送，
+最长等待 post_s + 宽限秒数；断流时按已有帧截段并在结果中标记截断。
 """
 from __future__ import annotations
 
@@ -12,6 +16,7 @@ import queue
 import shutil
 import subprocess
 import threading
+import time
 
 import numpy as np
 
@@ -19,25 +24,39 @@ import numpy as np
 class ClipBuffer:
     """逐路环形帧缓存（按事件时间窗裁剪，内存有上限）。"""
 
-    def __init__(self, window_s: float = 6.0, max_frames: int = 120):
+    def __init__(self, window_s: float = 10.0, max_frames: int = 300):
         self.window_s = float(window_s)
         self.max_frames = int(max_frames)
         self._frames: dict[str, list[tuple[float, np.ndarray]]] = {}
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
 
     def push(self, camera_id: str, ts: float, image) -> None:
         if image is None:
             return
-        with self._lock:
+        with self._cond:
             buf = self._frames.setdefault(camera_id, [])
             buf.append((ts, np.array(image, copy=True)))
             cutoff = ts - self.window_s
             while buf and (buf[0][0] < cutoff or len(buf) > self.max_frames):
                 buf.pop(0)
+            self._cond.notify_all()
 
     def snapshot(self, camera_id: str) -> list[tuple[float, np.ndarray]]:
         with self._lock:
             return list(self._frames.get(camera_id, []))
+
+    def window(self, camera_id: str, start_ts: float, end_ts: float,
+               wait_timeout: float = 0.0) -> list[tuple[float, np.ndarray]]:
+        """取 [start_ts, end_ts] 内的帧；wait_timeout>0 时等到 end_ts 被覆盖或超时。"""
+        deadline = time.monotonic() + max(0.0, wait_timeout)
+        with self._cond:
+            while True:
+                buf = self._frames.get(camera_id, [])
+                covered = bool(buf) and buf[-1][0] >= end_ts
+                if covered or time.monotonic() >= deadline:
+                    return [f for f in buf if start_ts <= f[0] <= end_ts]
+                self._cond.wait(timeout=max(0.0, deadline - time.monotonic()))
 
     def clear(self) -> None:
         with self._lock:
@@ -81,12 +100,17 @@ def _encode_ppm_clip(frames: list[tuple[float, np.ndarray]], fps: float,
 
 
 class ClipRecorder:
-    """异步截段：事件触发时取缓存帧编码，完成回调写回事件。"""
+    """异步截段：事件触发时收集 [触发-pre_s, 触发+post_s] 窗口帧编码。"""
 
-    def __init__(self, buffer: ClipBuffer, evidence_dir: str):
+    def __init__(self, buffer: ClipBuffer, evidence_dir: str,
+                 pre_s: float = 10.0, post_s: float = 20.0,
+                 grace_s: float = 10.0, enabled: bool = True):
         self.buffer = buffer
         self.evidence_dir = evidence_dir
-        self.enabled = shutil.which("ffmpeg") is not None
+        self.pre_s = float(pre_s)
+        self.post_s = float(post_s)
+        self.grace_s = float(grace_s)
+        self.enabled = bool(enabled) and shutil.which("ffmpeg") is not None
         self._queue: queue.Queue = queue.Queue(maxsize=32)
         self._thread: threading.Thread | None = None
         if self.enabled:
@@ -95,11 +119,11 @@ class ClipRecorder:
             self._thread.start()
 
     def submit(self, camera_id: str, event_id: str, tag: str, fps: float,
-               done_cb=None) -> bool:
+               trigger_ts: float | None = None, done_cb=None) -> bool:
         """入队一次截段；队列满时丢弃（快照证据不受影响）。"""
         if not self.enabled:
             return False
-        job = (camera_id, event_id, tag, float(fps), done_cb)
+        job = (camera_id, event_id, tag, float(fps), trigger_ts, done_cb)
         try:
             self._queue.put_nowait(job)
             return True
@@ -111,15 +135,25 @@ class ClipRecorder:
             job = self._queue.get()
             if job is None:
                 return
-            camera_id, event_id, tag, fps, done_cb = job
-            frames = self.buffer.snapshot(camera_id)
+            camera_id, event_id, tag, fps, trigger_ts, done_cb = job
+            if trigger_ts is None:
+                frames = self.buffer.snapshot(camera_id)
+                truncated = False
+            else:
+                start_ts = trigger_ts - self.pre_s
+                end_ts = trigger_ts + self.post_s
+                frames = self.buffer.window(
+                    camera_id, start_ts, end_ts,
+                    wait_timeout=self.post_s + self.grace_s)
+                truncated = (not frames) or frames[-1][0] < end_ts - 0.2
             if len(frames) < 2:
                 continue
             out_path = os.path.join(self.evidence_dir, f"{event_id}.{tag}.mp4")
             ok, digest = _encode_ppm_clip(frames, fps, out_path)
             if ok and done_cb is not None:
                 duration = max(0.0, frames[-1][0] - frames[0][0])
-                done_cb(event_id, tag, out_path, digest, round(duration, 2))
+                done_cb(event_id, tag, out_path, digest, round(duration, 2),
+                        truncated)
 
     def close(self) -> None:
         if not self.enabled:

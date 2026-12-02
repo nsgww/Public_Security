@@ -6,6 +6,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from k3edge.ingestion.synthetic import SyntheticSource, list_scenes  # noqa: E402
+from k3edge.ingestion.disconnected import DisconnectedSource  # noqa: E402
 
 
 def _read_to(src: SyntheticSource, seq: int):
@@ -69,6 +70,13 @@ def main() -> None:
     f100 = _read_to(src4, 100)
     gray = f100.image.mean(axis=2)
     assert int((gray > 60).sum()) > 1500, "t=10s 车辆亮斑异常"
+
+    src5 = DisconnectedSource("cam-off", width=704, height=576, fps=10)
+    src5.open()
+    assert src5.read() is None
+    assert src5.status()["state"] == "disconnected"
+    assert src5.status()["source"] == "none"
+    src5.close()
 
     print("ingestion ok")
 

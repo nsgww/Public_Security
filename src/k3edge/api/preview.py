@@ -27,19 +27,39 @@ def encode_bmp(image) -> bytes:
     return file_header + dib_header + pixels.tobytes()
 
 
-def encode_preview(image) -> tuple[str, bytes]:
+def _preview_size(width: int, height: int, max_width: int,
+                  max_height: int) -> tuple[int, int]:
+    scales = [1.0]
+    if max_width > 0:
+        scales.append(float(max_width) / max(1, width))
+    if max_height > 0:
+        scales.append(float(max_height) / max(1, height))
+    scale = min(scales)
+    return (max(1, int(round(width * scale))),
+            max(1, int(round(height * scale))))
+
+
+def encode_preview(image, *, quality: int = 72, max_width: int = 0,
+                   max_height: int = 0) -> tuple[str, bytes]:
     """Encode JPEG with OpenCV first, then Pillow, finally BMP."""
     rgb = np.asarray(image, dtype=np.uint8)
     if rgb.ndim != 3 or rgb.shape[2] != 3:
         raise ValueError("preview frame must be HxWx3")
+    height, width = rgb.shape[:2]
+    out_width, out_height = _preview_size(
+        width, height, int(max_width), int(max_height))
+    quality = max(30, min(95, int(quality)))
 
     # OpenCV is materially faster than Pillow on the K3 CPU.  The source
     # frame is RGB, while imencode expects BGR.
     try:
         import cv2
+        if (out_width, out_height) != (width, height):
+            rgb = cv2.resize(
+                rgb, (out_width, out_height), interpolation=cv2.INTER_AREA)
         bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
         ok, output = cv2.imencode(
-            ".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, 72])
+            ".jpg", bgr, [cv2.IMWRITE_JPEG_QUALITY, quality])
         if ok:
             return "image/jpeg", output.tobytes()
     except Exception:
@@ -49,16 +69,26 @@ def encode_preview(image) -> tuple[str, bytes]:
         from PIL import Image
     except ImportError:
         return "image/bmp", encode_bmp(image)
+    pil_image = Image.fromarray(rgb, mode="RGB")
+    if (out_width, out_height) != (width, height):
+        pil_image = pil_image.resize(
+            (out_width, out_height), resample=Image.Resampling.BILINEAR)
     output = io.BytesIO()
-    Image.fromarray(rgb, mode="RGB").save(
-        output, format="JPEG", quality=72, optimize=False, progressive=False)
+    pil_image.save(
+        output, format="JPEG", quality=quality, optimize=False,
+        progressive=False)
     return "image/jpeg", output.getvalue()
 
 
 class PreviewStore:
-    def __init__(self, max_age_s: float = 10.0, max_fps: float = 8.0):
+    def __init__(self, max_age_s: float = 10.0, max_fps: float = 8.0,
+                 max_width: int = 0, max_height: int = 0,
+                 jpeg_quality: int = 72):
         self.max_age_s = float(max_age_s)
         self.max_fps = max(1.0, float(max_fps))
+        self.max_width = max(0, int(max_width))
+        self.max_height = max(0, int(max_height))
+        self.jpeg_quality = max(30, min(95, int(jpeg_quality)))
         self._cond = threading.Condition()
         self._stop = threading.Event()
         self._items: dict[str, tuple[float, str, bytes, int, float]] = {}
@@ -79,6 +109,7 @@ class PreviewStore:
             "publish_ts": 0.0,
             "last_bytes": 0,
             "last_age_ms": 0.0,
+            "last_encode_ms": 0.0,
             "last_content_type": "",
         })
 
@@ -106,10 +137,15 @@ class PreviewStore:
 
     def update(self, camera_id: str, image) -> None:
         """Synchronous compatibility path used by tests and snapshots."""
-        content_type, payload = encode_preview(image)
+        started = time.perf_counter()
+        content_type, payload = encode_preview(
+            image, quality=self.jpeg_quality, max_width=self.max_width,
+            max_height=self.max_height)
+        encode_ms = (time.perf_counter() - started) * 1000.0
         now = time.monotonic()
         with self._cond:
-            self._publish_locked(camera_id, content_type, payload, now)
+            self._publish_locked(
+                camera_id, content_type, payload, now, encode_ms=encode_ms)
             self._cond.notify_all()
 
     def _encode_loop(self) -> None:
@@ -136,7 +172,11 @@ class PreviewStore:
                 else:
                     image = np.frombuffer(payload, dtype=np.uint8).reshape(
                         height, width, 3)
-                content_type, jpeg = encode_preview(image)
+                started = time.perf_counter()
+                content_type, jpeg = encode_preview(
+                    image, quality=self.jpeg_quality,
+                    max_width=self.max_width, max_height=self.max_height)
+                encode_ms = (time.perf_counter() - started) * 1000.0
             except Exception:
                 with self._cond:
                     self._next_due[camera_id] = time.monotonic() + 0.2
@@ -145,12 +185,14 @@ class PreviewStore:
             now = time.monotonic()
             with self._cond:
                 self._publish_locked(
-                    camera_id, content_type, jpeg, source_ts, now)
+                    camera_id, content_type, jpeg, source_ts, now,
+                    encode_ms=encode_ms)
                 self._next_due[camera_id] = now + 1.0 / self.max_fps
                 self._cond.notify_all()
 
     def _publish_locked(self, camera_id: str, content_type: str, payload: bytes,
-                        source_ts: float, now: float | None = None) -> None:
+                        source_ts: float, now: float | None = None,
+                        encode_ms: float = 0.0) -> None:
         now = now or time.monotonic()
         stats = self._camera_stats(camera_id)
         seq = self._items.get(camera_id, (0, "", b"", 0, 0))[3] + 1
@@ -163,6 +205,7 @@ class PreviewStore:
         stats["publish_ts"] = now
         stats["last_bytes"] = len(payload)
         stats["last_age_ms"] = round(age_ms, 1)
+        stats["last_encode_ms"] = round(max(0.0, encode_ms), 1)
         stats["last_content_type"] = content_type
 
     def get(self, camera_id: str) -> tuple[str, bytes] | None:
@@ -174,6 +217,14 @@ class PreviewStore:
             if time.monotonic() - created > self.max_age_s:
                 return None
             return content_type, payload
+
+    def clear(self, camera_id: str) -> None:
+        with self._cond:
+            self._items.pop(camera_id, None)
+            self._pending.pop(camera_id, None)
+            self._next_due.pop(camera_id, None)
+            self._stats.pop(camera_id, None)
+            self._cond.notify_all()
 
     def wait_next(self, camera_id: str, last_seq: int,
                   timeout: float = 5.0) -> dict | None:
@@ -213,7 +264,8 @@ class PreviewStore:
             return {
                 "preview_fps": round(fps, 1),
                 "preview_age_ms": round(age_ms, 1),
-                "preview_encode_ms": stats["last_age_ms"],
+                "preview_encode_ms": stats["last_encode_ms"],
+                "preview_source_age_ms": stats["last_age_ms"],
                 "preview_jpeg_bytes": stats["last_bytes"],
                 "preview_frames_in": stats["frames_in"],
                 "preview_frames_out": stats["frames_out"],

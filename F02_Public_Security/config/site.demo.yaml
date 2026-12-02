@@ -1,0 +1,96 @@
+# Demo 点位配置：四个合成场景各绑定一路摄像机。
+# 注意：signal.mode 取值 off / shadow / sim 必须加引号（YAML 中 off 是布尔字面量）。
+
+site_id: demo-site-01
+config_version: site.demo-v1
+
+tokens:
+  admin: demo-admin-token
+  config: demo-config-token
+  duty: demo-duty-token
+  traffic: demo-traffic-token
+
+cameras:
+  - {camera_id: cam-square, source: synthetic, scene: f01_gathering, width: 640, height: 360, fps: 10}
+  - {camera_id: cam-gate, source: synthetic, scene: f02_fence, width: 640, height: 360, fps: 10}
+  - {camera_id: cam-school, source: synthetic, scene: f03_school, width: 640, height: 360, fps: 10}
+  - {camera_id: cam-junction, source: synthetic, scene: f04_junction, width: 640, height: 360, fps: 10}
+
+scenarios:
+  - scenario: F01
+    camera_id: cam-square
+    rule_version: f01-v1
+    zones:
+      - {zone_id: 人员聚集区, kind: polygon, points: [[0.2, 0.3], [0.8, 0.3], [0.8, 0.9], [0.2, 0.9]], attrs: {label: 人员聚集区, category: watch}}
+      - {zone_id: 排除区, kind: polygon, points: [[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1]], attrs: {label: 排除区, category: exclude, exclude: true}}
+    params: {warn_n: 6, warn_s: 2, esc_n: 9, esc_s: 2, rec_n: 3, rec_s: 2, cooldown_s: 1}
+
+  - scenario: F02
+    camera_id: cam-gate
+    rule_version: f02-v1
+    zones:
+      - {zone_id: 起始侧区域, kind: polygon, points: [[0.05, 0.25], [0.42, 0.25], [0.42, 0.75], [0.05, 0.75]], attrs: {label: A侧区域, category: side_a}}
+      - {zone_id: 护栏窄带, kind: band, points: [[0.44, 0.25], [0.56, 0.25], [0.56, 0.75], [0.44, 0.75]], attrs: {label: 护栏带, category: fence_band}}
+      - {zone_id: 对侧区域, kind: polygon, points: [[0.58, 0.25], [0.95, 0.25], [0.95, 0.75], [0.58, 0.75]], attrs: {label: B侧区域, category: side_b}}
+      - {zone_id: 合法开口, kind: polygon, points: [[0.40, 0.0], [0.60, 0.0], [0.60, 0.18], [0.40, 0.18]], attrs: {label: 合法开口, category: opening, opening: true}}
+    params: {dedupe_window_s: 5, occlusion_grace_s: 0.8, band_timeout_s: 15}
+
+  - scenario: F03
+    camera_id: cam-school
+    rule_version: f03-v1
+    zones:
+      - {zone_id: 候行区, kind: polygon, points: [[0.08, 0.58], [0.32, 0.58], [0.32, 0.92], [0.08, 0.92]], attrs: {label: 候行区, category: waiting}}
+      - {zone_id: 斑马线, kind: polygon, points: [[0.35, 0.15], [0.65, 0.15], [0.65, 0.85], [0.35, 0.85]], attrs: {label: 斑马线, category: zebra}}
+      - {zone_id: 车道观察区, kind: polygon, points: [[0.66, 0.55], [0.99, 0.55], [0.99, 0.99], [0.66, 0.99]], attrs: {label: 车道观察区, category: vehicle_lane}}
+      - {zone_id: 机动车停止线, kind: line, points: [[0.78, 0.55], [0.78, 0.99]], attrs: {label: 机动车停止线, category: stop_line, direction: left}}
+    params: {junction_id: jct-school, approach_id: ped, ttl_ms: 15000, req_n: 1, req_s: 2, yield_min_speed: 0.015}
+
+  - scenario: F04
+    camera_id: cam-junction
+    rule_version: f04-v1
+    zones:
+      - {zone_id: 东侧进口区, kind: polygon, points: [[0.55, 0.35], [0.90, 0.35], [0.90, 0.65], [0.55, 0.65]], attrs: {label: 东侧进口区, category: approach}}
+    params: {junction_id: jct-demo, approach_id: east, ttl_ms: 8000, confirm_s: 2, clear_s: 3}
+
+signal:
+  mode: "sim"            # off / shadow / sim
+  junctions:
+    jct-demo:
+      approaches: [east, west, north, south]
+      phases:
+        P1: {approaches: [east, west], min_green: 4, max_green: 12}
+        P2: {approaches: [north, south], min_green: 4, max_green: 12}
+      yellow_s: 1.0
+      all_red_s: 0.5
+    jct-school:
+      approaches: [ped, vehicle]
+      phases:
+        P_veh: {approaches: [vehicle], min_green: 4, max_green: 10}
+        P_ped: {approaches: [ped], min_green: 3, max_green: 8}
+      yellow_s: 1.0
+      all_red_s: 0.5
+
+notify:
+  webhook_url: ""        # 空 = 仅写本地通知日志，不外发
+  timeout_s: 2
+
+# 事件证据短片窗口（秒）：触发前 pre_s + 触发后 post_s
+evidence:
+  pre_s: 10
+  post_s: 20
+
+# 板端模型（run_demo --detector onnx / run_model_check.py 使用）
+models:
+  detector:
+    backend: blob        # blob(合成演示) / onnx(真实模型) / auto
+    path: /var/lib/models/yolov8n.q.onnx
+    input_size: 640
+    threads: 8
+    conf: 0.25
+    iou: 0.45
+  pose:
+    path: /var/lib/models/rtmpose-t/end2end.onnx
+    threads: 8
+  vlm:
+    gguf: /var/lib/models/vlm/Qwen3VL/Qwen3VL-4B-Instruct-Q4_K_M.gguf
+    mmproj: /var/lib/models/vlm/Qwen3VL/mmproj-Qwen3VL-4B-Instruct-F16.gguf

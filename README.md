@@ -11,6 +11,13 @@
 | `docs/01-总体设计.md` | 架构、模块职责与边界、四个闭环、技术选型 |
 | `docs/02-接口契约.md` | 事件 / 信控 / 健康 API 契约与错误码 |
 | `docs/03-开发计划与冒烟测试.md` | 里程碑、每步任务、冒烟门禁与通过标准 |
+| `docs/04-下一期交付要求.md` | Demo 后转向试点验收的交付范围、指标、冒烟与里程碑 |
+| `docs/05-原一期交付要求.md` | 原一期需求基线、逐项完成状态和完成判断 |
+| `docs/摄像头数据需求规范.md` | 甲方需提供的摄像头 RTSP、截图、测试视频和区域标定数据格式 |
+| `F01_Public_Security/` | F01 人员聚集完整独立项目 |
+| `F02_Public_Security/` | F02 翻越护栏完整独立项目 |
+| `F03_Public_Security/` | F03 护学让行完整独立项目 |
+| `F04_Public_Security/` | F04 路口信控完整独立项目 |
 
 ## 快速开始（开发板上）
 
@@ -47,7 +54,7 @@ python3 scripts/custom_detect_probe.py --video /opt/Public_Security/data/fence-d
 - `http://192.168.1.179:18083/api/preview?camera_id=cam-rtsp-01` 最新分析帧（Header: `X-Token: demo-duty-token`，返回 JPEG）
 - `http://192.168.1.179:18083/api/preview/stream?camera_id=cam-rtsp-01&token=demo-duty-token` MJPEG 低延迟实时画面
 - WebUI“区域标定”使用 `GET/PUT /api/zones`；保存需 admin/config 令牌，区域覆盖写入配置旁的 `.zones.json`
-- WebUI“RTSP 接入”使用 `GET/PUT /api/sources`；保存后立即切换场景视频源，覆盖写入 `.sources.json`
+- WebUI“视频接入”使用 `GET/PUT /api/sources` 和 `POST /api/sources/upload`；支持 RTSP、离线视频热切换及主动断开，覆盖写入 `.sources.json`
 
 ## 本地开发（Windows 编码机）
 
@@ -56,6 +63,27 @@ python tools/board.py deploy     # 同步 src/config/scripts/tests/docs 到开�
 python tools/board.py smoke      # 在板上跑冒烟
 python tools/board.py exec "cd /opt/Public_Security && python3 scripts/run_demo.py"
 ```
+
+## 板端开机自启（F01–F03）
+
+板端用 systemd 模板单元托管 F01/F02/F03，开机自动拉起、异常退出自动重试，
+启动时复用各项目的 `start.sh run`：
+
+```bash
+python tools/board.py deploy                     # 会把 deploy/ 一并同步到板端
+python tools/board.py exec "cd /opt/Public_Security && sudo bash deploy/install_services.sh"
+```
+
+常用命令：
+
+```bash
+sudo bash deploy/install_services.sh status
+sudo bash deploy/install_services.sh restart
+journalctl -u public-security@F01 -f
+```
+
+细节见 `deploy/README.md`。启用 systemd 后，`start.sh bg/stop` 会拒绝执行并提示改用
+`systemctl`，避免两套进程管理抢同一个端口。
 
 ## 目录结构
 

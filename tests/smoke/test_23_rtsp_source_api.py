@@ -36,7 +36,9 @@ class FakeSource:
 
 
 def _request(url: str, token: str, method: str = "GET", body=None):
-    headers = {"X-Token": token}
+    headers = {}
+    if token:
+        headers["X-Token"] = token
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -69,14 +71,10 @@ def main() -> None:
                 f"{base}/api/sources", "demo-admin-token")
             assert status == 200 and len(data["data"]["sources"]) == 4, data
 
-            try:
-                _request(
-                    f"{base}/api/sources?camera_id=cam-square&scenario=F01",
-                    "demo-duty-token", "PUT",
-                    {"uri": "rtsp://example/live"})
-                raise AssertionError("duty role must not update source")
-            except urllib.error.HTTPError as exc:
-                assert exc.code == 401, exc.code
+            status, updated = _request(
+                f"{base}/api/sources?camera_id=cam-square&scenario=F01",
+                "", "PUT", {"uri": "rtsp://example/live"})
+            assert status == 200 and updated["ok"], updated
 
             try:
                 _request(
@@ -117,10 +115,47 @@ def main() -> None:
             assert pipe["source"].opened and pipe["source"].uri == uri
             assert created[0].closed
 
+            file_uri = "/opt/Public_Security/data/uploads/videos/test.mp4"
+            status, data = _request(
+                f"{base}/api/sources?camera_id=cam-school&scenario=F03",
+                "demo-admin-token", "PUT",
+                {"source": "file", "uri": file_uri,
+                 "width": 0, "height": 0, "fps": 4})
+            assert status == 200 and data["ok"], data
+            row = data["data"]["sources"][0]
+            assert row["source"] == "file" and row["uri"] == file_uri, row
+            pipe = next(item for item in app._pipes
+                        if item["camera"].camera_id == "cam-school")
+            assert pipe["source"].source == "file"
+
+            try:
+                _request(
+                    f"{base}/api/sources?camera_id=cam-school&scenario=F03",
+                    "demo-admin-token", "PUT",
+                    {"source": "file", "uri": "relative.mp4",
+                     "width": 0, "height": 0, "fps": 4})
+                raise AssertionError("relative video path must be rejected")
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 400, exc.code
+
+            status, data = _request(
+                f"{base}/api/sources?camera_id=cam-school&scenario=F03",
+                "demo-admin-token", "PUT", {"source": "none"})
+            assert status == 200 and data["ok"], data
+            row = data["data"]["sources"][0]
+            assert row["source"] == "none" and row["uri"] == "", row
+            camera = app.site.camera("cam-school")
+            assert camera.source == "none" and camera.uri == ""
+            pipe = next(item for item in app._pipes
+                        if item["camera"].camera_id == "cam-school")
+            assert pipe["source"].source == "none"
+
             reloaded = load_site(str(config))
             camera = reloaded.camera("cam-square")
             assert camera.source == "rtsp" and camera.uri == uri
             assert camera.width == 1280 and camera.height == 720
+            camera = reloaded.camera("cam-school")
+            assert camera.source == "none" and camera.uri == ""
         finally:
             server.stop()
             app.close()

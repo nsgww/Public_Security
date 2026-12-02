@@ -1,4 +1,4 @@
-"""Smoke 22: authenticated zone read/write, persistence and hot reload."""
+"""Smoke 22: open zone read/write, persistence and hot reload."""
 import json
 import shutil
 import sys
@@ -28,7 +28,9 @@ class FakeSource:
 
 
 def _request(url: str, token: str, method: str = "GET", body=None):
-    headers = {"X-Token": token}
+    headers = {}
+    if token:
+        headers["X-Token"] = token
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -91,17 +93,9 @@ def main() -> None:
                 "demo-admin-token", "PUT", {"zones": f02_zones})
             assert status == 200, "Chinese zone ids must be accepted"
 
-            try:
-                _request(
-                    f"{base}/api/zones?camera_id=cam-square&scenario=F01",
-                    "demo-duty-token", "PUT", {"zones": zones})
-                raise AssertionError("duty role must not update zones")
-            except urllib.error.HTTPError as exc:
-                assert exc.code == 401, exc.code
-
             status, saved = _request(
                 f"{base}/api/zones?camera_id=cam-square&scenario=F01",
-                "demo-admin-token", "PUT", {"zones": zones})
+                "", "PUT", {"zones": zones})
             assert status == 200 and saved["ok"], saved
             override = zone_override_path(str(config))
             assert override.exists(), override

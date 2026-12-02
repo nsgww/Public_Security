@@ -1,4 +1,4 @@
-"""冒烟 08：事件中心 / 通知去重补传 / API 鉴权与路由 / 审计。"""
+"""冒烟 08：事件中心 / 通知去重补传 / 开放 API 路由 / 审计。"""
 import json
 import os
 import sys
@@ -125,10 +125,15 @@ def main() -> None:
     assert code == 200 and body["ok"] is True and "device" in body["data"]
 
     code, body = _req(f"{base}/api/events")
-    assert code == 401 and body["error"]["code"] == "E_UNAUTHORIZED"
+    assert code == 200 and body["data"]["total"] == 2
 
     code, body = _req(f"{base}/api/events", token=DUTY)
     assert code == 200 and body["data"]["total"] == 2
+
+    code, body = _req(f"{base}/api/events?active=1", token=DUTY)
+    assert code == 200 and body["data"]["total"] < 2
+    assert all(item["stage"] != "recovered"
+               for item in body["data"]["items"])
     code, body = _req(f"{base}/api/events?stage=closed&scenario=F01", token=TRAFFIC)
     assert code == 200 and body["data"]["total"] == 1
     assert body["data"]["items"][0]["event_id"] == ev2.event_id
@@ -138,14 +143,8 @@ def main() -> None:
     code, body = _req(f"{base}/api/events/nope", token=DUTY)
     assert code == 404 and body["error"]["code"] == "E_NOT_FOUND"
 
-    # ack 鉴权：无令牌 401；traffic 角色不足 401；duty 可结案
-    code, _ = _req(f"{base}/api/events/{ev1.event_id}/ack", method="POST",
-                   body={"by": "x"})
-    assert code == 401
-    code, _ = _req(f"{base}/api/events/{ev1.event_id}/ack", token=TRAFFIC,
-                   method="POST", body={"by": "x"})
-    assert code == 401
-    code, body = _req(f"{base}/api/events/{ev1.event_id}/ack", token=DUTY,
+    # 默认全部权限：无令牌即可结案
+    code, body = _req(f"{base}/api/events/{ev1.event_id}/ack",
                       method="POST", body={"by": "duty2", "note": "ok"})
     assert code == 200 and body["data"]["stage"] == "closed"
     code, body = _req(f"{base}/api/events/{ev1.event_id}/ack", token=DUTY,
@@ -154,7 +153,15 @@ def main() -> None:
 
     code, body = _req(f"{base}/api/signal/readback", token=DUTY)
     assert code == 200 and body["data"]["mode"] == "sim"
-    code, body = _req(f"{base}/api/config", token=DUTY)
+    previous_config_ui = os.environ.get("K3_CONFIG_UI_ENABLED")
+    os.environ["K3_CONFIG_UI_ENABLED"] = "1"
+    try:
+        code, body = _req(f"{base}/api/config", token=DUTY)
+    finally:
+        if previous_config_ui is None:
+            os.environ.pop("K3_CONFIG_UI_ENABLED", None)
+        else:
+            os.environ["K3_CONFIG_UI_ENABLED"] = previous_config_ui
     assert code == 200 and body["data"]["site_id"] == "demo-site-01"
     assert body["data"]["signal_mode"] == "sim"
     code, body = _req(f"{base}/api/nope", token=DUTY)

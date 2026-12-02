@@ -1,0 +1,84 @@
+site_id: f01-gathering
+config_version: f01-standalone-v1
+
+tokens:
+  admin: demo-admin-token
+  config: demo-config-token
+  duty: demo-duty-token
+  traffic: demo-traffic-token
+
+cameras:
+  - {camera_id: cam-f01, source: rtsp,
+     uri: rtsp://USER:PASSWORD@CAMERA_IP:554/Streaming/Channels/102,
+     width: 704, height: 576, fps: 10}
+
+scenarios:
+  - scenario: F01
+    camera_id: cam-f01
+    rule_version: f01-standalone-v1
+    zones:
+      - zone_id: 主监测区
+        kind: polygon
+        points: [[0.05, 0.28], [0.58, 0.28], [0.58, 0.94], [0.05, 0.94]]
+        attrs: {label: 主监测区, category: watch, area_m2: 180,
+                overlap_group: f01-square-a}
+      - zone_id: 次监测区
+        kind: polygon
+        points: [[0.58, 0.28], [0.95, 0.28], [0.95, 0.94], [0.58, 0.94]]
+        attrs: {label: 次监测区, category: watch, area_m2: 120,
+                overlap_group: f01-square-a}
+      - zone_id: 入口候场区
+        kind: polygon
+        points: [[0.12, 0.58], [0.48, 0.58], [0.48, 0.92], [0.12, 0.92]]
+        attrs: {label: 入口候场区, category: queue, area_m2: 70}
+      - zone_id: 画面边缘排除区
+        kind: polygon
+        points: [[0.00, 0.00], [0.10, 0.00], [0.10, 1.00], [0.00, 1.00]]
+        attrs: {label: 画面边缘排除区, category: exclude, exclude: true}
+    params:
+      warn_n: 8
+      warn_s: 2
+      esc_n: 12
+      esc_s: 2
+      rec_n: 3
+      rec_s: 2
+      cooldown_s: 1
+      queue_warn_n: 6
+      queue_warn_s: 5
+      queue_esc_n: 10
+      queue_esc_s: 5
+      queue_rec_n: 3
+      queue_rec_s: 3
+      active_windows: ["07:00-22:00"]
+      low_conf_threshold: 0.35
+      min_person_height: 0.04
+      freeze_diff_threshold: 0.25
+      freeze_seconds: 10
+
+models:
+  detector:
+    backend: onnx
+    path: /opt/Public_Security/F01_Public_Security/models/human_best.q.onnx
+    input_size: 640
+    threads: 8
+    conf: 0.25
+    iou: 0.45
+  pose:
+    path: /var/lib/models/rtmpose-t/end2end.onnx
+    threads: 8
+  vlm:
+    gguf: /var/lib/models/vlm/Qwen3VL/Qwen3VL-4B-Instruct-Q4_K_M.gguf
+    mmproj: /var/lib/models/vlm/Qwen3VL/mmproj-Qwen3VL-4B-Instruct-F16.gguf
+
+signal:
+  mode: "off"
+  junctions: {}
+
+notify:
+  webhook_url: ""
+  timeout_s: 2
+
+evidence:
+  enabled: true
+  pre_s: 10
+  post_s: 20

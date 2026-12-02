@@ -1,0 +1,46 @@
+# 真实主干道翻越护栏回放：单路视频 -> YOLO -> F02 轨迹规则。
+# 视频放在开发板后可用 --video 覆盖；默认路径由部署脚本同步。
+
+site_id: real-fence-01
+config_version: real-fence-v1
+
+tokens:
+  admin: demo-admin-token
+  config: demo-config-token
+  duty: demo-duty-token
+  traffic: demo-traffic-token
+
+cameras:
+  - {camera_id: cam-fence, source: file,
+     uri: /opt/Public_Security/data/fence-demo/netease_video.mp4,
+     width: 960, height: 540, fps: 1}
+
+scenarios:
+  - scenario: F02
+    camera_id: cam-fence
+    rule_version: f02-real-fence-v1
+    zones:
+      - {zone_id: 起始侧区域, kind: polygon,
+         points: [[0.58, 0.20], [0.86, 0.20], [0.86, 0.98], [0.58, 0.98]]}
+      - {zone_id: 护栏窄带, kind: band,
+         points: [[0.43, 0.08], [0.58, 0.08], [0.58, 0.98], [0.43, 0.98]]}
+      - {zone_id: 对侧区域, kind: polygon,
+         points: [[0.14, 0.08], [0.43, 0.08], [0.43, 0.98], [0.14, 0.98]]}
+    params: {dedupe_window_s: 5, occlusion_grace_s: 0.8, band_timeout_s: 15}
+
+models:
+  detector:
+    backend: onnx
+    path: /var/lib/models/yolov8n.q.onnx
+    input_size: 640
+    threads: 8
+    conf: 0.20
+    iou: 0.45
+
+signal:
+  mode: "off"
+  junctions: {}
+
+notify:
+  webhook_url: ""
+  timeout_s: 2

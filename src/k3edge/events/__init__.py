@@ -3,5 +3,7 @@ from .clips import ClipBuffer, ClipRecorder
 from .evidence import save_snapshot
 from .manager import EventManager
 from .store import EventStore
+from .vlm import VlmReviewer
 
-__all__ = ["EventStore", "EventManager", "ClipBuffer", "ClipRecorder", "save_snapshot"]
+__all__ = ["EventStore", "EventManager", "ClipBuffer", "ClipRecorder",
+           "VlmReviewer", "save_snapshot"]

@@ -67,6 +67,7 @@ class SiteCfg:
     models: dict = field(default_factory=dict)   # 模型路径/后端/线程数（detector/pose/vlm）
     signal: dict = field(default_factory=dict)   # 信控对接参数（模式/相位/白名单）
     notify: dict = field(default_factory=dict)   # 通知外发参数（webhook/超时）
+    evidence: dict = field(default_factory=dict) # 证据短片窗口（pre_s/post_s）
     tokens: dict = field(default_factory=dict)   # 演示角色令牌 role->token
 
     def camera(self, camera_id: str) -> CameraCfg | None:

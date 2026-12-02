@@ -22,6 +22,24 @@ def point_in_polygon(pt: tuple[float, float], poly: list[list[float]]) -> bool:
     return inside
 
 
+def box_polygon_overlap_ratio(box: tuple[float, float, float, float],
+                              poly: list[list[float]],
+                              samples: int = 5) -> float:
+    """Estimate the fraction of an xywh box that lies inside a polygon."""
+    x, y, width, height = (float(value) for value in box)
+    if width <= 0 or height <= 0 or len(poly) < 3:
+        return 0.0
+    grid = max(1, int(samples))
+    inside = 0
+    for row in range(grid):
+        sample_y = y + (row + 0.5) * height / grid
+        for col in range(grid):
+            sample_x = x + (col + 0.5) * width / grid
+            if point_in_polygon((sample_x, sample_y), poly):
+                inside += 1
+    return inside / float(grid * grid)
+
+
 def _cross(o: tuple[float, float], a: tuple[float, float], b: tuple[float, float]) -> float:
     return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
 

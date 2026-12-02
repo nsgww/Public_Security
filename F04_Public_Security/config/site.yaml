@@ -1,0 +1,48 @@
+site_id: f04-junction
+config_version: f04-standalone-v1
+
+tokens:
+  admin: demo-admin-token
+  config: demo-config-token
+  duty: demo-duty-token
+  traffic: demo-traffic-token
+
+cameras:
+  - {camera_id: cam-f04, source: rtsp,
+     uri: rtsp://USER:PASSWORD@CAMERA_IP:554/Streaming/Channels/104,
+     width: 704, height: 576, fps: 10}
+
+scenarios:
+  - scenario: F04
+    camera_id: cam-f04
+    rule_version: f04-standalone-v1
+    zones:
+      - {zone_id: 东进口检测区, kind: polygon, points: [[0.2, 0.1], [0.8, 0.1], [0.8, 0.5], [0.2, 0.5]], attrs: {label: 东进口检测区, category: approach}}
+    params: {junction_id: jct-demo, approach_id: east, ttl_ms: 8000, confirm_s: 2, clear_s: 3}
+
+models:
+  detector:
+    backend: onnx
+    path: /opt/Public_Security/F04_Public_Security/models/yolov8n.q.onnx
+    input_size: 640
+    threads: 8
+    conf: 0.25
+    iou: 0.45
+  pose:
+    path: /var/lib/models/rtmpose-t/end2end.onnx
+    threads: 8
+  vlm:
+    gguf: /var/lib/models/vlm/Qwen3VL/Qwen3VL-4B-Instruct-Q4_K_M.gguf
+    mmproj: /var/lib/models/vlm/Qwen3VL/mmproj-Qwen3VL-4B-Instruct-F16.gguf
+
+signal:
+  mode: "off"
+  junctions: {}
+
+notify:
+  webhook_url: ""
+  timeout_s: 2
+
+evidence:
+  pre_s: 10
+  post_s: 20

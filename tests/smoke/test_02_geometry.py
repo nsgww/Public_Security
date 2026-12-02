@@ -6,7 +6,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 from k3edge.rules.geometry import (  # noqa: E402
-    point_in_polygon, segments_intersect, trail_crossed_line)
+    box_polygon_overlap_ratio, point_in_polygon,
+    segments_intersect, trail_crossed_line)
 
 SQUARE = [[0.2, 0.2], [0.8, 0.2], [0.8, 0.8], [0.2, 0.8]]
 
@@ -16,6 +17,10 @@ def main() -> None:
     assert point_in_polygon((0.1, 0.5), SQUARE) is False
     assert point_in_polygon((0.5, 0.9), SQUARE) is False
     assert point_in_polygon((0.21, 0.21), SQUARE) is True
+    assert box_polygon_overlap_ratio((0.3, 0.3, 0.2, 0.2), SQUARE) == 1.0
+    partial = box_polygon_overlap_ratio((0.7, 0.3, 0.4, 0.4), SQUARE)
+    assert 0.19 < partial < 0.41, partial
+    assert box_polygon_overlap_ratio((0.0, 0.0, 0.1, 0.1), SQUARE) == 0.0
 
     # 线段相交
     assert segments_intersect((0.0, 0.0), (1.0, 1.0), (0.0, 1.0), (1.0, 0.0)) is True

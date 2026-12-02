@@ -74,6 +74,11 @@ notify:
   webhook_url: ""        # 空 = 仅写本地通知日志，不外发
   timeout_s: 2
 
+# 事件证据短片窗口（秒）：触发前 pre_s + 触发后 post_s
+evidence:
+  pre_s: 10
+  post_s: 20
+
 # 板端模型（run_demo --detector onnx / run_model_check.py 使用）
 models:
   detector:

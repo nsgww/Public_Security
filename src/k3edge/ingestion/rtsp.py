@@ -83,7 +83,9 @@ class RtspSource(FrameSource):
             "-max_delay", "0", "-reorder_queue_size", "0",
             "-rtsp_transport", "tcp", "-timeout", "5000000",
             "-i", self.uri, "-an",
-            "-vf", f"fps={self.fps:g},scale={self.width}:{self.height}",
+            "-vf", (f"fps={self.fps:g},"
+                    f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
+                    f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:color=black"),
             "-fps_mode", "passthrough",
             "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
         ]

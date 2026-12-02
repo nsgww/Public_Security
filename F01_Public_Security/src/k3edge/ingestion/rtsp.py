@@ -1,0 +1,208 @@
+"""RTSP 实时流源（ffmpeg 子进程解码，TCP 优先，退避重连）。
+
+- rtsp_transport=tcp，H.264/H.265，凭据走 URI（日志不打印）
+- 解码在子进程 + 读线程中完成，read() 永不阻塞主循环
+- 断流按 1/2/4/8/16/30s 退避重连，健康状态实时上报
+"""
+from __future__ import annotations
+
+import queue
+import subprocess
+import threading
+import time
+
+import numpy as np
+
+from ..domain import Frame
+from .base import FrameSource
+
+_BACKOFF = (1, 2, 4, 8, 16, 30)
+
+
+class RtspSource(FrameSource):
+    can_retry = True
+
+    def __init__(self, source_id: str, uri: str, width: int = 1920,
+                 height: int = 1080, fps: float = 10,
+                 connect_timeout_s: float = 8.0, read_timeout_s: float = 12.0):
+        self.source_id = source_id
+        self.uri = uri
+        self.width, self.height = int(width), int(height)
+        self.fps = float(fps)
+        self._proc: subprocess.Popen | None = None
+        self._reader: threading.Thread | None = None
+        # 推理慢于视频源时只保留最新画面，避免排队帧造成秒级延迟。
+        self._q: queue.Queue = queue.Queue(maxsize=1)
+        self._stop = threading.Event()
+        self._seq = 0
+        self._t0 = 0.0
+        self._state = "init"
+        self._read_times: list[float] = []
+        self._reconnects = 0
+        self._attempt = 0
+        self._next_retry = 0.0
+        self.connect_timeout_s = float(connect_timeout_s)
+        self.read_timeout_s = float(read_timeout_s)
+        self._spawn_at = 0.0
+        self._last_frame_at = 0.0
+        self._dropped = 0
+        self._frame_sink = None
+
+    def set_frame_sink(self, sink) -> None:
+        """Receive decoded RGB bytes before they enter the analysis queue."""
+        self._frame_sink = sink
+
+    def open(self) -> None:
+        self._stop.clear()
+        self._state = "reconnecting"
+        self._next_retry = 0.0
+
+    def _spawn(self) -> None:
+        cmd = self.ffmpeg_command()
+        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL, bufsize=0)
+        self._q = queue.Queue(maxsize=1)
+        self._reader = threading.Thread(
+            target=self._reader_loop, args=(self._proc, self._q), daemon=True,
+            name=f"rtsp-{self.source_id}")
+        self._reader.start()
+        self._t0 = time.time()
+        self._seq = 0
+        self._spawn_at = time.monotonic()
+        self._last_frame_at = 0.0
+
+    def ffmpeg_command(self) -> list[str]:
+        """Low-latency RTSP command based on the vendor YOLOVision pipeline."""
+        return [
+            "ffmpeg", "-nostdin", "-v", "error",
+            "-threads", "1", "-filter_threads", "1",
+            "-fflags", "nobuffer+discardcorrupt",
+            "-flags", "low_delay",
+            "-probesize", "32768", "-analyzeduration", "0",
+            "-fpsprobesize", "0",
+            "-max_delay", "0", "-reorder_queue_size", "0",
+            "-rtsp_transport", "tcp", "-timeout", "5000000",
+            "-i", self.uri, "-an",
+            "-vf", (f"fps={self.fps:g},"
+                    f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
+                    f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:color=black"),
+            "-fps_mode", "passthrough",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ]
+
+    def _reader_loop(self, proc: subprocess.Popen, q: queue.Queue) -> None:
+        n = self.width * self.height * 3
+        frame = bytearray()
+        while not self._stop.is_set():
+            remain = n - len(frame)
+            try:
+                chunk = (proc.stdout.read(remain)
+                         if proc.stdout is not None and remain > 0 else b"")
+            except (OSError, ValueError):
+                chunk = b""
+            if not chunk:
+                self._publish(q, None)
+                return
+            frame.extend(chunk)
+            if len(frame) == n:
+                data = bytes(frame)
+                frame.clear()
+                if self._frame_sink is not None:
+                    try:
+                        self._frame_sink(data, self.width, self.height)
+                    except Exception:
+                        pass
+                self._publish(q, data)
+
+    def _publish(self, q: queue.Queue, data: bytes | None) -> None:
+        """覆盖未消费帧，让 read() 始终拿到当前最新画面。"""
+        while not self._stop.is_set():
+            try:
+                q.put_nowait(data)
+                return
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    self._dropped += 1
+                except queue.Empty:
+                    pass
+
+    def read(self) -> Frame | None:
+        if self._stop.is_set():
+            return None
+        if self._proc is None:
+            if time.monotonic() < self._next_retry:
+                return None
+            try:
+                self._spawn()
+            except OSError:
+                self._schedule_retry()
+                return None
+        try:
+            data = self._q.get(timeout=0.25)
+        except queue.Empty:
+            if self._proc is not None and self._proc.poll() is not None:
+                self._close_proc()
+                self._schedule_retry()
+                return None
+            now = time.monotonic()
+            if self._state == "ok":
+                last = self._last_frame_at or self._spawn_at
+                timeout = self.read_timeout_s
+            else:
+                last = self._spawn_at
+                timeout = self.connect_timeout_s
+            if now - last > timeout:
+                self._close_proc()
+                self._schedule_retry()
+            return None
+        if data is None:
+            self._close_proc()
+            self._schedule_retry()
+            return None
+        ts = time.time()
+        seq = self._seq
+        self._seq += 1
+        self._attempt = 0
+        self._state = "ok"
+        self._last_frame_at = time.monotonic()
+        now = time.monotonic()
+        self._read_times = [t for t in self._read_times if now - t <= 5.0]
+        self._read_times.append(now)
+        return Frame(seq=seq, ts=ts, mono=max(0.0, ts - self._t0),
+                     image=np.frombuffer(data, dtype=np.uint8).reshape(
+                         self.height, self.width, 3),
+                     source_id=self.source_id, width=self.width,
+                     height=self.height)
+
+    def _schedule_retry(self) -> None:
+        delay = _BACKOFF[min(self._attempt, len(_BACKOFF) - 1)]
+        self._attempt += 1
+        self._state = "reconnecting"
+        self._reconnects += 1
+        self._next_retry = time.monotonic() + delay
+        print(f"[rtsp] {self.source_id} reconnecting in {delay}s")
+
+    def _close_proc(self) -> None:
+        if self._proc is not None:
+            try:
+                self._proc.kill()
+            except OSError:
+                pass
+            self._proc = None
+        if self._reader is not None:
+            self._reader.join(timeout=1)
+            self._reader = None
+
+    def status(self) -> dict:
+        fps = 0.0
+        if len(self._read_times) >= 2:
+            span = self._read_times[-1] - self._read_times[0]
+            fps = round((len(self._read_times) - 1) / span, 2) if span > 0 else 0.0
+        return {"camera_id": self.source_id, "state": self._state,
+                "fps": fps if self._state == "ok" else 0.0, "measured_fps": fps,
+                "reconnects": self._reconnects, "dropped_frames": self._dropped}
+
+    def close(self) -> None:
+        self._stop.set()
+        self._close_proc()

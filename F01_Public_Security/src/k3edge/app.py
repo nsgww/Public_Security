@@ -1,0 +1,1425 @@
+"""编排层：把帧源 → 检测 → 跟踪 → 规则 → 事件/信控/通知 串成闭环。
+
+边界：只做组装与调度；各模块能力在各自包内。
+运行形态：
+- run(max_frames, speed)：顺序跑帧（speed=0 全速，供冒烟；speed=1 实时，供演示）；
+- 多路源为逻辑并行：一轮各源各取一帧，共享同一份事件/信控/健康底座。
+"""
+from __future__ import annotations
+
+import os
+import io
+from pathlib import Path
+import threading
+import time
+
+import numpy as np
+
+from .api import ApiContext, ApiServer
+from .api.preview import PreviewStore
+from .config.models import SiteCfg, ZoneCfg
+from .config.model_overrides import normalize_detector, save_model_override
+from .config.sources import normalize_source, save_source_override
+from .config.thresholds import save_threshold_override
+from .config.versions import load_for_hot_reload
+from .config.zones import normalize_zones, save_zone_override
+from .domain import Frame, ObjClass, Severity, SignalRequest, iso_from_ts
+from .events import (
+    ClipBuffer, ClipRecorder, EventManager, EventStore, VlmReviewer,
+)
+from .events.evidence import ppm_to_png
+from .ingestion.base import FrameSource
+from .ingestion.disconnected import DisconnectedSource
+from .ingestion.synthetic import SyntheticSource
+from .notify import Outbox
+from .perception.detector import BlobDetector, Detector
+from .perception.overlay import annotate_detections
+from .perception.tracker import CentroidTracker
+from .platform import AuditLog, Auth, HealthMonitor, TimeAuthority
+from .rules.engine import RuleHit
+from .rules.geometry import box_polygon_overlap_ratio
+from .rules.scenarios import build_rule
+from .signal_link import SignalGate
+
+_DETECTION_LABELS = {
+    ObjClass.PERSON: "人员",
+    ObjClass.VEHICLE: "车辆",
+    ObjClass.NON_MOTOR: "非机动车",
+}
+
+
+class FreezeDetector:
+    """低算力画面冻结检测：缩略灰度帧平均差持续低于阈值即判冻结。"""
+
+    def __init__(self, diff_threshold: float = 0.25,
+                 freeze_seconds: float = 10.0):
+        self.diff_threshold = float(diff_threshold)
+        self.freeze_seconds = float(freeze_seconds)
+        self._last = None
+        self._same_since = None
+        self.frozen = False
+
+    def update(self, image) -> bool:
+        if image is None:
+            return self.frozen
+        sample = np.asarray(image)[::8, ::8]
+        gray = sample[:, :, :3].astype(np.float32).mean(axis=2)
+        now = time.monotonic()
+        if self._last is not None and self._last.shape == gray.shape:
+            diff = float(np.abs(gray - self._last).mean())
+            if diff <= self.diff_threshold:
+                self._same_since = self._same_since or now
+                self.frozen = now - self._same_since >= self.freeze_seconds
+            else:
+                self._same_since = None
+                self.frozen = False
+        self._last = gray
+        return self.frozen
+
+
+def _build_source(cam_cfg, loop: bool) -> FrameSource:
+    if cam_cfg.source == "none":
+        return DisconnectedSource(
+            cam_cfg.camera_id, width=cam_cfg.width,
+            height=cam_cfg.height, fps=cam_cfg.fps)
+    if cam_cfg.source == "synthetic":
+        return SyntheticSource(cam_cfg.camera_id, cam_cfg.scene,
+                               width=cam_cfg.width, height=cam_cfg.height,
+                               fps=cam_cfg.fps, loop=loop, t0=time.time())
+    if cam_cfg.source == "file":
+        from .ingestion.file_replay import FileReplaySource
+        return FileReplaySource(cam_cfg.camera_id, cam_cfg.uri,
+                                width=cam_cfg.width, height=cam_cfg.height,
+                                fps=cam_cfg.fps, loop=loop)
+    from .ingestion.rtsp import RtspSource
+    uri = os.environ.get("K3_RTSP_URL") or cam_cfg.uri
+    return RtspSource(cam_cfg.camera_id, uri,
+                      width=cam_cfg.width, height=cam_cfg.height, fps=cam_cfg.fps)
+
+
+def build_detector(site: SiteCfg) -> Detector:
+    """按配置构建检测器：默认合成演示，onnx 时加载板端量化模型。"""
+    m = dict(site.models.get("detector", {}) or {})
+    backend = str(m.get("backend", "blob")).lower()
+    path = str(m.get("path", ""))
+    if backend in ("onnx", "auto") and path and os.path.exists(path):
+        try:
+            from .perception.onnx_yolo import OnnxYoloDetector
+            return OnnxYoloDetector(
+                path, input_size=int(m.get("input_size", 640)),
+                conf=float(m.get("conf", 0.25)), iou=float(m.get("iou", 0.45)),
+                threads=int(m.get("threads", 8)))
+        except Exception:
+            if backend == "onnx":
+                raise
+    return BlobDetector()
+
+
+def _freeze_detector(site: SiteCfg, camera_id: str) -> FreezeDetector:
+    scenario = next(
+        (item for item in site.scenarios
+         if item.camera_id == camera_id and item.scenario == "F01"),
+        None)
+    params = dict(scenario.params) if scenario else {}
+    return FreezeDetector(
+        diff_threshold=float(params.get("freeze_diff_threshold", 0.25)),
+        freeze_seconds=float(params.get("freeze_seconds", 10.0)),
+    )
+
+
+class EdgeApp:
+    def __init__(self, site: SiteCfg, *, data_dir: str = "data",
+                 config_path: str = "", loop: bool = False,
+                 detector: Detector | None = None,
+                 source_factory=None, time_authority=None):
+        self.site = site
+        self.data_dir = data_dir
+        self.config_path = config_path
+        os.makedirs(data_dir, exist_ok=True)
+
+        # 平台底座
+        self.audit = AuditLog(os.path.join(data_dir, "audit.jsonl"))
+        self.auth = Auth(site.tokens)
+        self.time_authority = time_authority or TimeAuthority(audit=self.audit)
+        self.time_authority.start()
+        self.health = HealthMonitor(
+            data_dir, time_authority=self.time_authority)
+        preview_fps = float(os.environ.get("K3_PREVIEW_FPS", "12"))
+        preview_max_width = int(os.environ.get(
+            "K3_PREVIEW_MAX_WIDTH", "0"))
+        preview_max_height = int(os.environ.get(
+            "K3_PREVIEW_MAX_HEIGHT", "480"))
+        preview_quality = int(os.environ.get(
+            "K3_PREVIEW_JPEG_QUALITY", "72"))
+        self.preview = PreviewStore(
+            max_fps=preview_fps, max_width=preview_max_width,
+            max_height=preview_max_height, jpeg_quality=preview_quality)
+        self.overlay_preview = PreviewStore(
+            max_fps=preview_fps, max_width=preview_max_width,
+            max_height=preview_max_height, jpeg_quality=preview_quality)
+        self._overlay_clients: dict[str, int] = {}
+        self._overlay_lock = threading.RLock()
+
+        # 信控安全闸
+        self.gate = SignalGate(
+            site.signal, audit=self.audit,
+            time_guard=self.time_authority.control_allowed)
+        self.gate.start()
+
+        # 事件中心 + 通知
+        self.store = EventStore(
+            os.path.join(data_dir, "events.db"), audit=self.audit)
+        self.outbox = Outbox(os.path.join(data_dir, "outbox"),
+                             webhook_url=str(site.notify.get("webhook_url", "")),
+                             timeout_s=float(site.notify.get("timeout_s", 2)),
+                             audit=self.audit)
+        clip_cfg = dict(getattr(site, "evidence", {}) or {})
+        clip_pre = float(clip_cfg.get("pre_s", 10.0))
+        clip_post = float(clip_cfg.get("post_s", 20.0))
+        max_fps = max((c.fps for c in site.cameras), default=10)
+        self.clips = ClipBuffer(
+            window_s=clip_pre + clip_post + 2.0,
+            max_frames=int((clip_pre + clip_post + 2.0) * max_fps) + 8)
+        self.clip_recorder = ClipRecorder(self.clips,
+                                          os.path.join(data_dir, "evidence"),
+                                          pre_s=clip_pre, post_s=clip_post,
+                                          enabled=bool(clip_cfg.get(
+                                              "enabled", True)))
+        vlm_cfg = dict(getattr(site, "models", {}).get("vlm", {}) or {})
+        self.vlm = VlmReviewer(
+            self.store, os.path.join(data_dir, "evidence"),
+            gguf=str(vlm_cfg.get("gguf", "")),
+            mmproj=str(vlm_cfg.get("mmproj", "")),
+            timeout_s=float(vlm_cfg.get("timeout_s", 120.0)),
+            max_tokens=int(vlm_cfg.get("max_tokens", 64)),
+            enabled=bool(vlm_cfg.get("enabled", True)))
+        self.manager = EventManager(self.store,
+                                    os.path.join(data_dir, "evidence"),
+                                    site.site_id, notify_cb=self._notify,
+                                    audit=self.audit,
+                                    clip_recorder=self.clip_recorder,
+                                    vlm_reviewer=self.vlm,
+                                    time_info_cb=self.time_authority.snapshot)
+        self.outbox.reconcile_events(self.store.all_events())
+        self.outbox.start_retry(
+            interval_s=float(site.notify.get("retry_interval_s", 5.0)))
+
+        # 感知与规则：一路摄像机一条流水线
+        self.detector: Detector = detector or build_detector(site)
+        self._det_stats: dict[str, dict] = {}
+        self._process_error_audit: dict[str, float] = {}
+        self._latest_detections: dict[str, dict] = {}
+        self._rules_lock = threading.RLock()
+        self._source_lock = threading.RLock()
+        self._model_lock = threading.RLock()
+        self._detection_lock = threading.RLock()
+        self._pipes = []
+        self.loop = loop
+        self._source_factory = source_factory or (
+            lambda camera: _build_source(camera, loop))
+        factory = self._source_factory
+        for cam in site.cameras:
+            rules = [(sc, build_rule(sc)) for sc in site.scenarios
+                     if sc.camera_id == cam.camera_id]
+            source = factory(cam)
+            pipe = {
+                "camera": cam,
+                "source": source,
+                "tracker": CentroidTracker(),
+                "rules": rules,
+                "freeze_detector": _freeze_detector(site, cam.camera_id),
+            }
+            if hasattr(source, "set_frame_sink"):
+                source.set_frame_sink(
+                    lambda data, width, height, cid=cam.camera_id:
+                    self.preview.submit_raw(cid, data, width, height))
+                pipe["live_preview"] = True
+            self._pipes.append(pipe)
+
+    # ---------------- 组装细节 ----------------
+
+    def _notify(self, ev) -> None:
+        self.outbox.post(ev)
+        self.outbox.flush()
+
+    def health_snapshot(self) -> dict:
+        snapshot = self.health.snapshot(
+            signal_info=self.gate.readback(),
+            counts={"events_open": self.store.count_open(),
+                    "outbox_pending": self.outbox.pending_count(),
+                    "event_store_integrity": self.store.integrity_status["status"]},
+            notification_info=self.outbox.snapshot(),
+        )
+        overlap_cameras: dict[str, set[str]] = {}
+        for scenario in self.site.scenarios:
+            if scenario.scenario != "F01":
+                continue
+            for zone in scenario.zones:
+                group = str(zone.attrs.get("overlap_group", "") or "")
+                if group:
+                    overlap_cameras.setdefault(group, set()).add(
+                        scenario.camera_id)
+        pipe_by_camera = {
+            pipe["camera"].camera_id: pipe for pipe in self._pipes
+        }
+        for source in snapshot["sources"]:
+            camera_id = source["camera_id"]
+            pipe = pipe_by_camera.get(camera_id, {})
+            groups = [
+                group for group, cameras in overlap_cameras.items()
+                if camera_id in cameras and len(cameras) > 1
+            ]
+            source.update({
+                "source_type": (
+                    pipe["camera"].source if pipe else ""),
+                "detections_last": 0,
+                "person_count": 0,
+                "vehicle_count": 0,
+                "non_motor_count": 0,
+                "excluded_last": 0,
+                "inference_ms": 0.0,
+                "inference_error": "",
+                "detector_model": self.detector.model_version,
+                "frozen": bool(pipe.get("_frozen", False)),
+                "overlap_groups": groups,
+                "overlap_hint": "画面区域重叠，人数可能重复" if groups else "",
+                "device_anomalies": sorted(
+                    key for key, active in
+                    pipe.get("_device_alerts", {}).items() if active),
+            })
+            source.update(self._det_stats.get(camera_id, {}))
+            source.update(self.preview.stats(camera_id))
+        return snapshot
+
+    def detections_for_camera(self, camera_id: str = "") -> dict:
+        """返回最近一次归一化检测结果，供 WebUI 画布叠加显示。"""
+        camera = self.site.camera(camera_id) if camera_id else (
+            self.site.cameras[0] if self.site.cameras else None)
+        if camera is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        with self._detection_lock:
+            item = self._latest_detections.get(camera.camera_id)
+            if item is None:
+                return {
+                    "camera_id": camera.camera_id,
+                    "width": camera.width,
+                    "height": camera.height,
+                    "detections": [],
+                    "age_ms": None,
+                    "stale": True,
+                    "model_version": self.detector.model_version,
+                }
+            age_ms = round(
+                max(0.0, (time.monotonic() - item["_monotonic"]) * 1000.0), 1)
+            return {
+                "camera_id": item["camera_id"],
+                "width": item["width"],
+                "height": item["height"],
+                "source_ts": item["source_ts"],
+                "inference_ms": item["inference_ms"],
+                "model_version": item["model_version"],
+                "detections": [dict(det) for det in item["detections"]],
+                "excluded_count": item.get("excluded_count", 0),
+                "age_ms": age_ms,
+                "stale": age_ms > 2500.0,
+            }
+
+    def _reset_camera_runtime(self, camera_id: str) -> None:
+        self.preview.clear(camera_id)
+        self.overlay_preview.clear(camera_id)
+        with self._detection_lock:
+            self._latest_detections.pop(camera_id, None)
+        self._det_stats[camera_id] = {
+            "detections_last": 0,
+            "person_count": 0,
+            "vehicle_count": 0,
+            "non_motor_count": 0,
+            "excluded_last": 0,
+            "inference_ms": 0.0,
+            "inference_error": "",
+            "detected_at": "",
+        }
+
+    def _apply_f01_exclusions(
+            self, camera_id: str, detections: list[Detection]
+    ) -> tuple[list[Detection], int]:
+        scenario = next(
+            (item for item in self.site.scenarios
+             if item.camera_id == camera_id and item.scenario == "F01"),
+            None,
+        )
+        if scenario is None:
+            return detections, 0
+        excludes = [
+            zone for zone in scenario.zones
+            if zone.kind in ("polygon", "rect")
+            and (zone.attrs.get("exclude", False)
+                 or zone.attrs.get("category") == "exclude")
+        ]
+        if not excludes:
+            return detections, 0
+        default_ratio = float(
+            scenario.params.get("exclude_overlap_ratio", 0.15))
+        visible = []
+        excluded_count = 0
+        for detection in detections:
+            is_excluded = (
+                detection.cls is ObjClass.PERSON
+                and any(
+                    box_polygon_overlap_ratio(
+                        (detection.x, detection.y,
+                         detection.w, detection.h), zone.points)
+                    >= float(zone.attrs.get(
+                        "exclude_overlap_ratio", default_ratio))
+                    for zone in excludes
+                )
+            )
+            if is_excluded:
+                excluded_count += 1
+            else:
+                visible.append(detection)
+        return visible, excluded_count
+
+    def acquire_preview_overlay(self, camera_id: str) -> dict:
+        """登记一个检测框预览消费者；为 0 时不生成叠加帧。"""
+        camera = self.site.camera(camera_id)
+        if camera is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        with self._overlay_lock:
+            count = self._overlay_clients.get(camera_id, 0) + 1
+            self._overlay_clients[camera_id] = count
+        return {"camera_id": camera_id, "clients": count}
+
+    def release_preview_overlay(self, camera_id: str) -> dict:
+        with self._overlay_lock:
+            count = max(0, self._overlay_clients.get(camera_id, 0) - 1)
+            if count:
+                self._overlay_clients[camera_id] = count
+            else:
+                self._overlay_clients.pop(camera_id, None)
+        return {"camera_id": camera_id, "clients": count}
+
+    def preview_overlay_active(self, camera_id: str) -> bool:
+        with self._overlay_lock:
+            return self._overlay_clients.get(camera_id, 0) > 0
+
+    def _available_models(self) -> list[dict]:
+        roots = []
+        if self.config_path:
+            project_root = Path(self.config_path).resolve().parent.parent
+            roots.append((str(project_root / "models"), True))
+        configured = str(
+            (self.site.models.get("detector", {}) or {}).get("path", ""))
+        if configured and Path(configured).is_absolute():
+            roots.append((str(Path(configured).parent), False))
+        extra = os.environ.get("K3_MODEL_DIRS", "")
+        roots.extend((item, True) for item in extra.split(os.pathsep) if item)
+        found: list[dict] = []
+        seen: set[str] = set()
+        for root, recursive in roots:
+            directory = Path(root)
+            if not directory.is_dir():
+                continue
+            try:
+                paths = sorted(
+                    directory.rglob("*.onnx") if recursive
+                    else directory.glob("*.onnx"))
+            except OSError:
+                continue
+            for path in paths:
+                resolved = str(path.resolve())
+                if resolved in seen:
+                    continue
+                seen.add(resolved)
+                try:
+                    size = path.stat().st_size
+                except OSError:
+                    size = 0
+                found.append({
+                    "name": path.name,
+                    "path": resolved,
+                    "size": size,
+                    "source": root,
+                })
+                if len(found) >= 200:
+                    return found
+        return found
+
+    def models_for_camera(self, camera_id: str = "") -> dict:
+        camera = self.site.camera(camera_id) if camera_id else (
+            self.site.cameras[0] if self.site.cameras else None)
+        if camera is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        configured = dict(self.site.models.get("detector", {}) or {})
+        current = {
+            "backend": configured.get("backend", "blob"),
+            "path": configured.get("path", ""),
+            "input_size": int(configured.get("input_size", 640)),
+            "threads": int(configured.get("threads", 8)),
+            "conf": float(configured.get("conf", 0.25)),
+            "iou": float(configured.get("iou", 0.45)),
+            "model_version": self.detector.model_version,
+            "execution_provider": getattr(
+                self.detector, "execution_provider", "CPU"),
+        }
+        return {
+            "camera_id": camera.camera_id,
+            "current": current,
+            "available": self._available_models(),
+        }
+
+    def update_model(self, camera_id: str, raw: dict) -> dict:
+        camera = self.site.camera(camera_id) if camera_id else (
+            self.site.cameras[0] if self.site.cameras else None)
+        if camera is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        clean = normalize_detector(raw)
+        model_path = Path(clean["path"])
+        if not model_path.is_file():
+            raise ValueError(f"模型文件不存在: {model_path}")
+        from .perception.onnx_yolo import OnnxYoloDetector
+        new_detector = OnnxYoloDetector(
+            clean["path"], input_size=clean["input_size"],
+            conf=clean["conf"], iou=clean["iou"], threads=clean["threads"])
+        persist = raw.get("persist", True)
+        if persist and self.config_path:
+            save_model_override(
+                self.config_path, self.site.site_id, clean)
+        with self._model_lock:
+            self.detector = new_detector
+            self.site.models.setdefault("detector", {}).update(clean)
+        self.audit.log(
+            "api", "model_switch", camera_id=camera.camera_id,
+            model_path=clean["path"],
+            model_version=new_detector.model_version,
+            execution_provider=new_detector.execution_provider,
+            persisted=bool(persist and self.config_path))
+        return self.models_for_camera(camera.camera_id)
+
+    def detect_image_bytes(self, data: bytes, filename: str = "") -> dict:
+        """Run the active detector on an uploaded JPEG/PNG/BMP/WebP image."""
+        if not data:
+            raise ValueError("图片内容为空")
+        image = None
+        try:
+            import cv2
+            decoded = cv2.imdecode(
+                np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if decoded is not None:
+                image = cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB)
+        except ImportError:
+            pass
+        if image is None:
+            try:
+                from PIL import Image, ImageOps
+                with Image.open(io.BytesIO(data)) as source:
+                    image = np.asarray(
+                        ImageOps.exif_transpose(source).convert("RGB"))
+            except Exception as exc:
+                raise ValueError("不支持的图片格式或图片已损坏") from exc
+        height, width = image.shape[:2]
+        if width <= 0 or height <= 0 or width * height > 50_000_000:
+            raise ValueError("图片尺寸非法或超过 5000 万像素")
+        started = time.perf_counter()
+        with self._model_lock:
+            detector = self.detector
+            detections = detector.detect(image)
+        inference_ms = (time.perf_counter() - started) * 1000.0
+        rows = [
+            {
+                "class": det.cls.value,
+                "label": _DETECTION_LABELS.get(det.cls, det.cls.value),
+                "confidence": round(float(det.conf), 4),
+                "box": [round(float(det.x), 6), round(float(det.y), 6),
+                        round(float(det.w), 6), round(float(det.h), 6)],
+            }
+            for det in detections
+        ]
+        return {
+            "filename": filename,
+            "width": width,
+            "height": height,
+            "detections": rows,
+            "count": len(rows),
+            "person_count": sum(row["class"] == "person" for row in rows),
+            "vehicle_count": sum(row["class"] == "vehicle" for row in rows),
+            "non_motor_count": sum(
+                row["class"] == "non_motor" for row in rows),
+            "inference_ms": round(inference_ms, 1),
+            "model_version": detector.model_version,
+            "execution_provider": getattr(
+                detector, "execution_provider", "CPU"),
+        }
+
+    def _f03_rule(self, camera_id: str = ""):
+        camera = self.site.camera(camera_id) if camera_id else (
+            self.site.cameras[0] if self.site.cameras else None)
+        if camera is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        pipe = next(
+            (item for item in self._pipes
+             if item["camera"].camera_id == camera.camera_id), None)
+        if pipe is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        with self._rules_lock:
+            for scenario, rule in pipe["rules"]:
+                if scenario.scenario == "F03":
+                    return camera, scenario, rule
+        raise KeyError(f"f03_not_enabled: {camera.camera_id}")
+
+    def f03_status(self, camera_id: str = "") -> dict:
+        camera, scenario, rule = self._f03_rule(camera_id)
+        status = rule.snapshot(time.time())
+        status.update({
+            "scenario": "F03",
+            "rule_version": scenario.rule_version,
+            "signal": self.gate.readback(
+                str(scenario.params.get("junction_id", "")) or None),
+        })
+        return status
+
+    def f03_manual_crossing(self, camera_id: str, raw: dict) -> dict:
+        camera, scenario, rule = self._f03_rule(camera_id)
+        action = str(raw.get("action", "request")).lower()
+        operator = str(raw.get("operator", "operator"))
+        note = str(raw.get("note", ""))
+        approach_id = str(scenario.params.get("approach_id", "ped"))
+        junction_id = str(scenario.params.get("junction_id", "jct-school"))
+        if action == "cancel":
+            cancelled = self.gate.cancel_by_approach(
+                junction_id, approach_id)
+            rule.record_manual_request(operator, "cancel")
+            self.audit.log(
+                "api", "f03_manual_crossing_cancel",
+                camera=camera.camera_id, operator=operator, note=note,
+                cancelled=cancelled)
+            return {
+                "cancelled": cancelled,
+                "status": rule.snapshot(time.time()),
+            }
+        if action != "request":
+            raise ValueError("action 必须为 request 或 cancel")
+        ttl_s = float(raw.get(
+            "ttl_s", max(1.0, float(scenario.params.get(
+                "ttl_ms", 15000)) / 1000.0)))
+        if ttl_s <= 0:
+            raise ValueError("ttl_s 必须大于 0")
+        now = time.time()
+        req = SignalRequest(
+            request_id=SignalRequest.new_id(),
+            junction_id=junction_id,
+            approach_id=approach_id,
+            type="ped_cross",
+            observed_at=iso_from_ts(now),
+            expires_at=iso_from_ts(now + ttl_s),
+            ttl_ms=int(ttl_s * 1000),
+            observed_ts=now,
+            expires_ts=now + ttl_s,
+            quality={
+                "manual": True,
+                "operator": operator,
+                "note": note,
+            },
+            config_version=self.site.config_version,
+        )
+        receipt = self.gate.submit(req, now, now_mono=time.monotonic())
+        rule.record_manual_request(operator, "request", req.request_id)
+        self.audit.log(
+            "api", "f03_manual_crossing_request",
+            camera=camera.camera_id, operator=operator, note=note,
+            request_id=req.request_id, receipt=receipt)
+        return {
+            "request_id": req.request_id,
+            "request": self.gate.request_data(req.request_id),
+            "receipt": receipt,
+            "status": rule.snapshot(now),
+        }
+
+    def f03_takeover(self, camera_id: str, raw: dict) -> dict:
+        camera, scenario, rule = self._f03_rule(camera_id)
+        active = bool(raw.get("active", True))
+        operator = str(raw.get("operator", "operator"))
+        note = str(raw.get("note", ""))
+        status = rule.set_manual_takeover(active, operator)
+        if active:
+            self.gate.cancel_by_approach(
+                str(scenario.params.get("junction_id", "jct-school")),
+                str(scenario.params.get("approach_id", "ped")))
+        self.audit.log(
+            "api", "f03_manual_takeover",
+            camera=camera.camera_id, active=active,
+            operator=operator, note=note)
+        status["signal"] = self.gate.readback(
+            str(scenario.params.get("junction_id", "")) or None)
+        return status
+
+    def event_snapshot_png(self, event_id: str) -> bytes:
+        ev = self.store.get(event_id)
+        if ev is None:
+            raise KeyError("event_not_found")
+        if ev.scenario != "F01" or not ev.evidence_ref:
+            raise FileNotFoundError("snapshot_not_found")
+        root = Path(self.manager.evidence_dir).resolve()
+        path = Path(ev.evidence_ref).resolve()
+        try:
+            if os.path.commonpath((str(root), str(path))) != str(root):
+                raise ValueError("snapshot_path_invalid")
+        except ValueError as exc:
+            raise ValueError("snapshot_path_invalid") from exc
+        if not path.is_file() or path.suffix.lower() != ".ppm":
+            raise FileNotFoundError("snapshot_not_found")
+        if path.stat().st_size > 20 * 1024 * 1024:
+            raise ValueError("snapshot_too_large")
+        return ppm_to_png(path.read_bytes())
+
+    def api_context(self, config_path: str = "") -> ApiContext:
+        return ApiContext(site=self.site, store=self.store, manager=self.manager,
+                          gate=self.gate, auth=self.auth, audit=self.audit,
+                          health_snapshot=self.health_snapshot,
+                          config_path=config_path,
+                          preview_frame=self.preview.get,
+                          preview_wait=self.preview.wait_next,
+                          preview_overlay_frame=self.overlay_preview.get,
+                          preview_overlay_wait=self.overlay_preview.wait_next,
+                          preview_overlay_acquire=self.acquire_preview_overlay,
+                          preview_overlay_release=self.release_preview_overlay,
+                          detections_get=self.detections_for_camera,
+                          zones_get=self.zones_for_camera,
+                          zones_put=self.update_zones,
+                          sources_get=self.sources_for_camera,
+                          sources_put=self.update_source,
+                          models_get=self.models_for_camera,
+                          models_put=self.update_model,
+                          f03_status=self.f03_status,
+                          f03_manual_crossing=self.f03_manual_crossing,
+                          f03_takeover=self.f03_takeover,
+                          image_detect=self.detect_image_bytes,
+                          f01_thresholds_get=self.f01_thresholds_for_camera,
+                          f01_thresholds_put=self.update_f01_thresholds,
+                          evidence_get=self.event_snapshot_png,
+                          config_reload=self.reload_config if config_path else None)
+
+    _F01_COUNT_FIELDS = (
+        "warn_n", "esc_n", "rec_n",
+        "queue_warn_n", "queue_esc_n", "queue_rec_n",
+    )
+    _F01_DURATION_FIELDS = (
+        "warn_s", "esc_s", "rec_s",
+        "queue_warn_s", "queue_esc_s", "queue_rec_s",
+    )
+    _F01_THRESHOLD_FIELDS = _F01_COUNT_FIELDS + _F01_DURATION_FIELDS
+
+    @staticmethod
+    def _effective_f01_thresholds(params: dict) -> dict:
+        count_defaults = {"warn_n": 20, "esc_n": 30, "rec_n": 15}
+        duration_defaults = {"warn_s": 10.0, "esc_s": 15.0, "rec_s": 20.0}
+        result = {
+            key: int(params.get(key, default))
+            for key, default in count_defaults.items()
+        }
+        result.update({
+            key: float(params.get(key, default))
+            for key, default in duration_defaults.items()
+        })
+        for key in (*count_defaults, *duration_defaults):
+            queue_key = f"queue_{key}"
+            result[queue_key] = (
+                int(params.get(queue_key, result[key]))
+                if key in count_defaults
+                else float(params.get(queue_key, result[key]))
+            )
+        return result
+
+    def f01_thresholds_for_camera(self, camera_id: str = "") -> dict:
+        camera = self.site.camera(camera_id) if camera_id else (
+            self.site.cameras[0] if self.site.cameras else None)
+        if camera is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        scenario = next(
+            (item for item in self.site.scenarios
+             if item.camera_id == camera.camera_id and item.scenario == "F01"),
+            None)
+        if scenario is None:
+            raise KeyError(f"F01_not_enabled: {camera.camera_id}")
+        thresholds = self._effective_f01_thresholds(scenario.params)
+        zones = []
+        for zone in scenario.zones:
+            category = zone.attrs.get("category", "watch")
+            if category not in ("watch", "queue"):
+                continue
+            prefix = "queue_" if category == "queue" else ""
+            zones.append({
+                "zone_id": zone.zone_id,
+                "category": category,
+                "thresholds": {
+                    name: (
+                        int(zone.attrs.get(
+                            f"{prefix}{name}", thresholds[f"{prefix}{name}"]))
+                        if name.endswith("_n") else
+                        float(zone.attrs.get(
+                            f"{prefix}{name}", thresholds[f"{prefix}{name}"]))
+                    )
+                    for name in (
+                        "warn_n", "esc_n", "rec_n",
+                        "warn_s", "esc_s", "rec_s",
+                    )
+                },
+            })
+        return {
+            "camera_id": camera.camera_id,
+            "scenario": "F01",
+            "thresholds": thresholds,
+            "zones": zones,
+        }
+
+    def update_f01_thresholds(self, camera_id: str, scenario_name: str,
+                              raw: dict) -> dict:
+        if scenario_name != "F01":
+            raise KeyError(f"scenario_not_found: {scenario_name}")
+        camera = self.site.camera(camera_id)
+        if camera is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        scenario = next(
+            (item for item in self.site.scenarios
+             if item.camera_id == camera_id and item.scenario == "F01"),
+            None)
+        if scenario is None:
+            raise KeyError(f"F01_not_enabled: {camera_id}")
+        if not isinstance(raw, dict) or not raw:
+            raise ValueError("请求体必须包含至少一个人数或持续时间字段")
+        unknown = set(raw) - set(self._F01_THRESHOLD_FIELDS)
+        if unknown:
+            raise ValueError(f"不支持的阈值字段: {', '.join(sorted(unknown))}")
+        updates = {}
+        for key, value in raw.items():
+            if key in self._F01_COUNT_FIELDS:
+                if (isinstance(value, bool) or not isinstance(value, int)
+                        or value < 0 or value > 10000):
+                    raise ValueError(f"{key} 必须为 0 到 10000 的整数")
+                updates[key] = value
+            else:
+                if (isinstance(value, bool)
+                        or not isinstance(value, (int, float))
+                        or value < 0 or value > 86400):
+                    raise ValueError(f"{key} 必须为 0 到 86400 的秒数")
+                updates[key] = float(value)
+        candidate = dict(scenario.params)
+        candidate.update(updates)
+        thresholds = self._effective_f01_thresholds(candidate)
+        for prefix in ("", "queue_"):
+            warn_n = thresholds[f"{prefix}warn_n"]
+            esc_n = thresholds[f"{prefix}esc_n"]
+            rec_n = thresholds[f"{prefix}rec_n"]
+            if warn_n < 1 or esc_n < 1 or rec_n > warn_n or warn_n > esc_n:
+                raise ValueError(
+                    f"{prefix or 'watch'} 阈值需满足 0≤恢复人数≤预警人数≤升级人数，"
+                    "且预警/升级人数必须大于 0")
+        if not self.config_path:
+            raise ValueError("config_path_not_available")
+        changed = {}
+        for key, value in updates.items():
+            old_value = scenario.params.get(key)
+            if old_value is None:
+                old_value = self._effective_f01_thresholds(
+                    scenario.params)[key]
+            if abs(float(old_value) - float(value)) > 1e-9:
+                changed[key] = value
+        if not changed:
+            return self.f01_thresholds_for_camera(camera_id)
+        categories = set()
+        if any(not key.startswith("queue_") for key in changed):
+            categories.add("watch")
+        if any(key.startswith("queue_") for key in changed):
+            categories.add("queue")
+        save_threshold_override(
+            self.config_path, self.site.site_id, camera_id, "F01", changed)
+        scenario.params.update(changed)
+        closed_events = self.manager.close_open_for_threshold_change(
+            camera_id=camera_id, scenario="F01",
+            categories=categories, by="api")
+        with self._rules_lock:
+            for pipe in self._pipes:
+                if pipe["camera"].camera_id != camera_id:
+                    continue
+                for sc, rule in pipe["rules"]:
+                    if sc is not scenario or sc.scenario != "F01":
+                        continue
+                    rule.params.update(changed)
+                    for runtimes, prefix in (
+                            (getattr(rule, "_watch_runtime", []), ""),
+                            (getattr(rule, "_queue_runtime", []), "queue_")):
+                        for runtime in runtimes:
+                            core = runtime["core"]
+                            zone = runtime["zone"]
+                            core.warn_n = int(rule._value(
+                                zone, prefix, "warn_n", 20))
+                            core.warn_s = float(rule._value(
+                                zone, prefix, "warn_s", 10))
+                            core.esc_n = int(rule._value(
+                                zone, prefix, "esc_n", 30))
+                            core.esc_s = float(rule._value(
+                                zone, prefix, "esc_s", 15))
+                            core.rec_n = int(rule._value(
+                                zone, prefix, "rec_n", 15))
+                            core.rec_s = float(rule._value(
+                                zone, prefix, "rec_s", 20))
+                            core.reset_timing()
+        self.audit.log(
+            "api", "f01_thresholds_update", camera_id=camera_id,
+            thresholds=thresholds,
+            closed_event_ids=[ev.event_id for ev in closed_events])
+        return self.f01_thresholds_for_camera(camera_id)
+
+    def zones_for_camera(self, camera_id: str = "") -> dict:
+        camera = self.site.camera(camera_id) if camera_id else (
+            self.site.cameras[0] if self.site.cameras else None)
+        if camera is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        scenarios = []
+        for scenario in self.site.scenarios:
+            if scenario.camera_id != camera.camera_id:
+                continue
+            scenarios.append({
+                "scenario": scenario.scenario,
+                "rule_version": scenario.rule_version,
+                "params": dict(scenario.params),
+                "zones": [
+                    {
+                        "zone_id": zone.zone_id,
+                        "kind": zone.kind,
+                        "points": [list(point) for point in zone.points],
+                        "attrs": dict(zone.attrs),
+                    }
+                    for zone in scenario.zones
+                ],
+            })
+        return {
+            "site_id": self.site.site_id,
+            "config_version": self.site.config_version,
+            "camera_id": camera.camera_id,
+            "width": camera.width,
+            "height": camera.height,
+            "scenarios": scenarios,
+        }
+
+    def update_zones(self, camera_id: str, scenario_name: str,
+                     raw_zones) -> dict:
+        scenario = next(
+            (item for item in self.site.scenarios
+             if item.scenario == scenario_name
+             and item.camera_id == camera_id), None)
+        if scenario is None:
+            raise KeyError(f"scenario_not_found: {scenario_name}")
+        zones = normalize_zones(raw_zones)
+        if not self.config_path:
+            raise ValueError("config_path_not_available")
+        save_zone_override(
+            self.config_path, self.site.site_id, camera_id,
+            scenario_name, zones)
+        scenario.zones = [
+            ZoneCfg(
+                zone_id=item["zone_id"], kind=item["kind"],
+                points=[list(point) for point in item["points"]],
+                attrs=dict(item["attrs"]))
+            for item in zones
+        ]
+        self.manager.close_open_for_threshold_change(
+            camera_id=camera_id, scenario=scenario_name, by="zone_update")
+        with self._rules_lock:
+            for pipe in self._pipes:
+                if pipe["camera"].camera_id != camera_id:
+                    continue
+                pipe["rules"] = [
+                    (sc, build_rule(sc) if sc.scenario == scenario_name else rule)
+                    for sc, rule in pipe["rules"]
+                ]
+        return self.zones_for_camera(camera_id)
+
+    def sources_for_camera(self, camera_id: str = "") -> dict:
+        cameras = ([self.site.camera(camera_id)] if camera_id
+                   else list(self.site.cameras))
+        if not cameras or any(camera is None for camera in cameras):
+            raise KeyError(f"camera_not_found: {camera_id}")
+        rows = []
+        for camera in cameras:
+            scenario = next(
+                (item for item in self.site.scenarios
+                 if item.camera_id == camera.camera_id), None)
+            rows.append({
+                "camera_id": camera.camera_id,
+                "scenario": scenario.scenario if scenario else "",
+                "source": camera.source,
+                "uri": camera.uri,
+                "width": camera.width,
+                "height": camera.height,
+                "fps": camera.fps,
+            })
+        return {"site_id": self.site.site_id, "sources": rows}
+
+    def update_source(self, camera_id: str, scenario_name: str,
+                      raw_source) -> dict:
+        camera = self.site.camera(camera_id)
+        scenario = next(
+            (item for item in self.site.scenarios
+             if item.scenario == scenario_name
+             and item.camera_id == camera_id), None)
+        if camera is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        if scenario is None:
+            raise KeyError(f"scenario_not_found: {scenario_name}")
+        clean = normalize_source(raw_source)
+        if not self.config_path:
+            raise ValueError("config_path_not_available")
+        save_source_override(
+            self.config_path, self.site.site_id, camera_id,
+            clean, scenario_name)
+        camera.source = clean["source"]
+        camera.uri = clean["uri"]
+        camera.width = clean["width"]
+        camera.height = clean["height"]
+        camera.fps = clean["fps"]
+
+        pipe = next(
+            (item for item in self._pipes
+             if item["camera"].camera_id == camera_id), None)
+        if pipe is not None:
+            new_source = self._source_factory(camera)
+            new_source.open()
+            old_source = pipe["source"]
+            with self._source_lock:
+                pipe["source"] = new_source
+                pipe["tracker"] = CentroidTracker()
+                pipe.pop("_last_state", None)
+                if hasattr(new_source, "set_frame_sink"):
+                    new_source.set_frame_sink(
+                        lambda data, width, height, cid=camera_id:
+                        self.preview.submit_raw(cid, data, width, height))
+                    pipe["live_preview"] = True
+                else:
+                    pipe.pop("live_preview", None)
+            try:
+                old_source.close()
+            except Exception:
+                pass
+            self._reset_camera_runtime(camera_id)
+            self.health.update_source(new_source.status())
+        return self.sources_for_camera(camera_id)
+
+    def reload_config(self, actor: str = "system") -> dict:
+        """发布或回滚后重建感知/规则/信控，保留事件库与审计底座。"""
+        if not self.config_path:
+            raise ValueError("config_path_not_available")
+        old_site = self.site
+        old_pipes = list(self._pipes)
+        old_detector = self.detector
+        old_gate = self.gate
+        candidate = load_for_hot_reload(Path(self.config_path))
+        if candidate.site_id != old_site.site_id:
+            raise ValueError("site_id 不能修改")
+
+        created = []
+        try:
+            for camera in candidate.cameras:
+                source = self._source_factory(camera)
+                source.open()
+                created.append((camera, source))
+        except Exception:
+            for _, source in created:
+                try:
+                    source.close()
+                except Exception:
+                    pass
+            raise
+
+        with self._source_lock:
+            self.site = candidate
+            self.gate.close()
+            self.gate = SignalGate(
+                candidate.signal, audit=self.audit,
+                time_guard=self.time_authority.control_allowed)
+            self.gate.start()
+            self.auth = Auth(candidate.tokens)
+            self.detector = build_detector(candidate)
+            self.manager.site_id = candidate.site_id
+            self._pipes = []
+            for camera, source in created:
+                rules = [(sc, build_rule(sc)) for sc in candidate.scenarios
+                         if sc.camera_id == camera.camera_id]
+                pipe = {
+                    "camera": camera,
+                    "source": source,
+                    "tracker": CentroidTracker(),
+                    "rules": rules,
+                    "freeze_detector": _freeze_detector(
+                        candidate, camera.camera_id),
+                }
+                if hasattr(source, "set_frame_sink"):
+                    source.set_frame_sink(
+                        lambda data, width, height, cid=camera.camera_id:
+                        self.preview.submit_raw(cid, data, width, height))
+                    pipe["live_preview"] = True
+                self._pipes.append(pipe)
+                self.health.update_source(source.status())
+        for old_pipe in old_pipes:
+            try:
+                old_pipe["source"].close()
+            except Exception:
+                pass
+        self.audit.log(actor, "config_hot_reload",
+                       config_path=self.config_path,
+                       from_version=old_site.config_version,
+                       to_version=candidate.config_version)
+        return {
+            "from_version": old_site.config_version,
+            "to_version": candidate.config_version,
+            "site_id": candidate.site_id,
+            "cameras": len(candidate.cameras),
+            "scenarios": len(candidate.scenarios),
+        }
+
+    # ---------------- 帧处理 ----------------
+
+    def _handle_hit(self, pipe, sc, rule, hit: RuleHit, frame: Frame) -> None:
+        if hit.kind.startswith("event_"):
+            if sc.scenario == "F03" and hit.kind == "event_new":
+                readback = self.gate.readback(
+                    str(sc.params.get("junction_id", "")) or None)
+                hit.payload["phase"] = readback.get("phase")
+                hit.payload["phase_mode"] = readback.get("mode")
+                hit.payload["phase_source_ts"] = readback.get("source_ts")
+                hit.payload["phase_known"] = bool(readback.get("phase"))
+                hit.payload["manual_takeover"] = bool(
+                    getattr(rule, "_manual_takeover", False))
+                if not hit.payload["phase_known"]:
+                    reasons = list(hit.payload.get("review_reasons", []))
+                    if "phase_unknown" not in reasons:
+                        reasons.append("phase_unknown")
+                    hit.payload["review_reasons"] = reasons
+                    hit.payload["uncertain"] = True
+            self.manager.on_hit(
+                hit, camera_id=pipe["camera"].camera_id, scenario=sc.scenario,
+                rule_version=sc.rule_version,
+                model_version=self.detector.model_version, frame=frame,
+                fps=pipe["camera"].fps,
+                detections=pipe.get("_detections"))
+        elif hit.kind in ("demand_on", "demand_escalate"):
+            p = hit.payload
+            req = SignalRequest(
+                request_id=SignalRequest.new_id(),
+                junction_id=str(p["junction_id"]), approach_id=str(p["approach_id"]),
+                type=str(p.get("req_type", "vehicle_present")),
+                observed_at=iso_from_ts(hit.ts),
+                expires_at=iso_from_ts(hit.ts + float(p.get("ttl_ms", 8000)) / 1000.0),
+                ttl_ms=int(p.get("ttl_ms", 8000)),
+                observed_ts=hit.ts,
+                expires_ts=hit.ts + float(p.get("ttl_ms", 8000)) / 1000.0,
+                quality=dict(p.get("quality", {})),
+                config_version=self.site.config_version,
+            )
+            receipt = self.gate.submit(
+                req, hit.ts, now_mono=time.monotonic())
+            self.audit.log(
+                "rules", "ped_cross_demand",
+                camera=pipe["camera"].camera_id, scenario=sc.scenario,
+                level=p.get("level", "normal"),
+                request_id=req.request_id, receipt=receipt)
+        elif hit.kind == "demand_off":
+            p = hit.payload
+            self.gate.cancel_by_approach(str(p["junction_id"]), str(p["approach_id"]))
+            self.audit.log(
+                "rules", "ped_cross_cancel",
+                camera=pipe["camera"].camera_id, scenario=sc.scenario,
+                reason=p.get("reason", ""))
+        elif hit.kind == "warning_on":
+            p = hit.payload
+            req = SignalRequest(
+                request_id=SignalRequest.new_id(),
+                junction_id=str(p["junction_id"]),
+                approach_id=str(p["approach_id"]),
+                type=str(p.get("req_type", "school_warning")),
+                observed_at=iso_from_ts(hit.ts),
+                expires_at=iso_from_ts(
+                    hit.ts + float(p.get("ttl_ms", 60000)) / 1000.0),
+                ttl_ms=int(p.get("ttl_ms", 60000)),
+                observed_ts=hit.ts,
+                expires_ts=hit.ts + float(p.get("ttl_ms", 60000)) / 1000.0,
+                quality={"periods": list(p.get("periods", []))},
+                config_version=self.site.config_version,
+            )
+            receipt = self.gate.submit(
+                req, hit.ts, now_mono=time.monotonic())
+            self.audit.log(
+                "rules", "school_warning_on",
+                camera=pipe["camera"].camera_id, request_id=req.request_id,
+                receipt=receipt, periods=p.get("periods", []))
+        elif hit.kind == "warning_off":
+            p = hit.payload
+            self.gate.cancel_by_approach(
+                str(p["junction_id"]), str(p["approach_id"]))
+            self.audit.log(
+                "rules", "school_warning_off",
+                camera=pipe["camera"].camera_id,
+                reason=p.get("reason", ""))
+        elif hit.kind == "occupancy":
+            self.audit.log("rules", "occupancy", camera=pipe["camera"].camera_id,
+                           scenario=sc.scenario, **hit.payload)
+        elif hit.kind == "pedestrian_state":
+            self.audit.log("rules", "pedestrian_state",
+                           camera=pipe["camera"].camera_id,
+                           scenario=sc.scenario, **hit.payload)
+
+    def _device_unavailable_after(self, camera_id: str) -> float:
+        scenario = next(
+            (item for item in self.site.scenarios
+             if item.camera_id == camera_id and item.scenario == "F01"),
+            None)
+        params = scenario.params if scenario else {}
+        try:
+            return max(0.0, float(params.get("device_unavailable_s", 5.0)))
+        except (TypeError, ValueError):
+            return 5.0
+
+    def _set_device_anomaly(self, pipe: dict, anomaly: str, active: bool,
+                            ts: float, source_state: str = "") -> None:
+        camera_id = pipe["camera"].camera_id
+        alerts = pipe.setdefault("_device_alerts", {})
+        key = f"DEVICE:{camera_id}:{anomaly}"
+        is_open = self.manager.has_open_key(key)
+        was_active = bool(alerts.get(anomaly, False))
+        if active and (was_active or is_open):
+            alerts[anomaly] = True
+            return
+        if not active and not was_active and not is_open:
+            alerts[anomaly] = False
+            return
+        if not active and not is_open:
+            alerts[anomaly] = False
+            return
+
+        message = {
+            "source_unavailable": "视频源不可用",
+            "frozen": "画面冻结",
+        }.get(anomaly, "设备异常")
+        kind = "event_new" if active else "event_recover"
+        severity = (Severity.CRITICAL if anomaly == "frozen"
+                    else Severity.WARN) if active else Severity.INFO
+        hit = RuleHit(kind, ts, severity, {
+            "key": key,
+            "zone_id": "设备状态",
+            "reason": message if active else f"{message}已恢复",
+            "device_anomaly": anomaly,
+            "source_state": source_state,
+        })
+        event = self.manager.on_hit(
+            hit, camera_id=camera_id, scenario="DEVICE",
+            rule_version="device-health-v1",
+            model_version=self.detector.model_version,
+        )
+        if event is not None:
+            alerts[anomaly] = active
+            self.audit.log(
+                "device", f"{anomaly}_{'started' if active else 'recovered'}",
+                camera_id=camera_id, event_id=event.event_id,
+                source_state=source_state)
+
+    def _update_source_anomaly(self, pipe: dict, status: dict,
+                               now_mono: float, ts: float) -> None:
+        state = str(status.get("state", "unknown")).lower()
+        source_type = pipe["camera"].source
+        # A finite offline-video replay ending is expected, not a camera fault.
+        if source_type in ("file", "synthetic") and state == "exhausted":
+            pipe.pop("_source_unavailable_since", None)
+            return
+        if state == "ok":
+            pipe.pop("_source_unavailable_since", None)
+            self._set_device_anomaly(
+                pipe, "source_unavailable", False, ts, source_state=state)
+            return
+        since = pipe.setdefault("_source_unavailable_since", now_mono)
+        if now_mono - since >= self._device_unavailable_after(
+                pipe["camera"].camera_id):
+            self._set_device_anomaly(
+                pipe, "source_unavailable", True, ts, source_state=state)
+
+    def _update_freeze_anomaly(self, pipe: dict, frozen: bool,
+                               now_mono: float, ts: float) -> None:
+        if frozen:
+            pipe.pop("_freeze_clear_since", None)
+            self._set_device_anomaly(
+                pipe, "frozen", True, ts, source_state="ok")
+            return
+        key = f"DEVICE:{pipe['camera'].camera_id}:frozen"
+        if not pipe.get("_device_alerts", {}).get("frozen", False) \
+                and not self.manager.has_open_key(key):
+            pipe.pop("_freeze_clear_since", None)
+            return
+        since = pipe.setdefault("_freeze_clear_since", now_mono)
+        scenario = next(
+            (item for item in self.site.scenarios
+             if item.camera_id == pipe["camera"].camera_id
+             and item.scenario == "F01"),
+            None)
+        try:
+            stable_s = max(0.0, float(
+                (scenario.params if scenario else {}).get(
+                    "device_recovery_s", 2.0)))
+        except (TypeError, ValueError):
+            stable_s = 2.0
+        if now_mono - since >= stable_s:
+            pipe.pop("_freeze_clear_since", None)
+            self._set_device_anomaly(
+                pipe, "frozen", False, ts, source_state="ok")
+
+    def process_frame(self, pipe, frame: Frame, source=None) -> None:
+        source = source or pipe["source"]
+        st = source.status()
+        now_mono = time.monotonic()
+        self._update_source_anomaly(pipe, st, now_mono, frame.ts)
+        if st.get("state") == "ok" and pipe.get("_last_state") == "reconnecting":
+            pipe["tracker"] = CentroidTracker()
+        pipe["_last_state"] = st.get("state")
+        self.clips.push(pipe["camera"].camera_id, frame.ts, frame.image)
+        freeze_detector = pipe.get("freeze_detector")
+        frozen = freeze_detector.update(frame.image) if freeze_detector else False
+        if frozen != bool(pipe.get("_frozen")):
+            self.audit.log(
+                "video", "source_frozen" if frozen else "source_freeze_cleared",
+                camera=pipe["camera"].camera_id)
+        pipe["_frozen"] = frozen
+        self._update_freeze_anomaly(
+            pipe, frozen, time.monotonic(), frame.ts)
+        started = time.perf_counter()
+        dets = self.detector.detect(frame.image)
+        camera_id = pipe["camera"].camera_id
+        visible_dets, excluded_count = self._apply_f01_exclusions(
+            camera_id, dets)
+        pipe["_detections"] = visible_dets
+        inference_ms = (time.perf_counter() - started) * 1000.0
+        person_count = sum(d.cls is ObjClass.PERSON for d in visible_dets)
+        vehicle_count = sum(d.cls is ObjClass.VEHICLE for d in visible_dets)
+        non_motor_count = sum(d.cls is ObjClass.NON_MOTOR for d in visible_dets)
+        self._det_stats[camera_id] = {
+            "detections_last": len(visible_dets),
+            "person_count": person_count,
+            "vehicle_count": vehicle_count,
+            "non_motor_count": non_motor_count,
+            "excluded_last": excluded_count,
+            "inference_ms": round(inference_ms, 1),
+            "detected_at": iso_from_ts(time.time()),
+        }
+        with self._detection_lock:
+            self._latest_detections[camera_id] = {
+                "camera_id": camera_id,
+                "width": int(frame.width),
+                "height": int(frame.height),
+                "source_ts": iso_from_ts(frame.ts),
+                "inference_ms": round(inference_ms, 1),
+                "model_version": self.detector.model_version,
+                "excluded_count": excluded_count,
+                "detections": [
+                    {
+                        "class": det.cls.value,
+                        "label": _DETECTION_LABELS.get(det.cls, det.cls.value),
+                        "confidence": round(float(det.conf), 4),
+                        "box": [round(float(det.x), 6),
+                                round(float(det.y), 6),
+                                round(float(det.w), 6),
+                                round(float(det.h), 6)],
+                    }
+                    for det in visible_dets
+                ],
+                "_monotonic": time.monotonic(),
+            }
+        needs_overlay = self.preview_overlay_active(camera_id)
+        needs_annotated_preview = needs_overlay or not pipe.get("live_preview")
+        annotated = (annotate_detections(
+            frame.image, visible_dets, inference_ms)
+                     if needs_annotated_preview else None)
+        if needs_overlay:
+            self.overlay_preview.submit_image(camera_id, annotated)
+        if not pipe.get("live_preview"):
+            self.preview.submit_image(camera_id, annotated)
+        tracks = pipe["tracker"].update(frame.ts, dets)
+        with self._rules_lock:
+            rules = list(pipe["rules"])
+        for sc, rule in rules:
+            hits = rule.update(frame.ts, tracks)
+            if frozen and sc.scenario == "F01":
+                hits = [hit for hit in hits if hit.kind == "event_recover"]
+            for hit in hits:
+                self._handle_hit(pipe, sc, rule, hit, frame)
+        self.manager.update_active_durations(camera_id, frame.ts)
+        self.gate.tick(
+            frame.ts, now_mono=time.monotonic(), sim_time=frame.ts)
+        self.health.update_source(st)
+
+    def run(self, max_frames: int | None = None, speed: float = 0.0) -> dict:
+        """跑帧。max_frames 指每路源的帧数上限；speed=0 全速，>0 按倍速实时。"""
+        for pipe in self._pipes:
+            pipe["source"].open()
+        rounds = 0
+        exhausted: set[int] = set()
+        t_start = time.monotonic()
+        min_fps = min(p["camera"].fps for p in self._pipes)
+        period = 1.0 / min_fps  # 一轮各源各一帧 ≈ 一个帧周期
+        while True:
+            if max_frames is not None and rounds >= max_frames:
+                break
+            if len(exhausted) == len(self._pipes):
+                break
+            for i, pipe in enumerate(self._pipes):
+                if i in exhausted:
+                    continue
+                with self._source_lock:
+                    source = pipe["source"]
+                frame = source.read()
+                if frame is None:
+                    status = source.status()
+                    self._update_source_anomaly(
+                        pipe, status, time.monotonic(), time.time())
+                    self.health.update_source(status)
+                    if getattr(source, "can_retry", False):
+                        time.sleep(0.2)
+                        continue
+                    exhausted.add(i)
+                    continue
+                try:
+                    self.process_frame(pipe, frame, source)
+                except Exception as exc:
+                    camera_id = pipe["camera"].camera_id
+                    message = f"{type(exc).__name__}: {exc}"
+                    self.health.update_source(source.status())
+                    self._det_stats.setdefault(camera_id, {}).update({
+                        "inference_error": message,
+                        "inference_error_at": iso_from_ts(time.time()),
+                    })
+                    now = time.monotonic()
+                    last = self._process_error_audit.get(camera_id, 0.0)
+                    if now - last >= 5.0:
+                        self._process_error_audit[camera_id] = now
+                        self.audit.log(
+                            "app", "frame_process_error",
+                            camera=camera_id, error=message)
+                    time.sleep(0.05)
+            rounds += 1
+            if speed > 0:
+                time.sleep(period / speed)
+        stats = {"rounds": rounds,
+                 "elapsed_s": round(time.monotonic() - t_start, 3),
+                 "events": self.store.query(page_size=1)[1],
+                 "signal_requests": len(self.gate.requests())}
+        self.audit.log("app", "run_finished", **stats)
+        return stats
+
+    def close(self) -> None:
+        self.gate.close()
+        self.time_authority.close()
+        self.outbox.close()
+        for pipe in self._pipes:
+            pipe["source"].close()
+        self.preview.close()
+        self.overlay_preview.close()
+        self.clip_recorder.close()
+        self.vlm.close()
+        self.clips.clear()
+        self.store.close()

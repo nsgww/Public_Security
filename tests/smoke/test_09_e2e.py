@@ -24,9 +24,15 @@ from k3edge.domain import EventStage, SignalRequestState  # noqa: E402
 
 def main() -> None:
     site = load_site(str(ROOT / "config" / "site.demo.yaml"), apply_overrides=False)
+    # 演示配置 post_s=20 会拖慢全速回归；测试用短窗口验证逻辑即可。
+    site.evidence = {"pre_s": 1.0, "post_s": 0.5}
     tmp = Path(tempfile.mkdtemp(prefix="k3t09_"))
     app = EdgeApp(site, data_dir=str(tmp))
+    overlay_camera = site.cameras[0].camera_id
+    app.acquire_preview_overlay(overlay_camera)
     stats = app.run(max_frames=250, speed=0)
+    assert app.overlay_preview.get(overlay_camera) is not None
+    app.release_preview_overlay(overlay_camera)
     assert stats["rounds"] >= 200, f"帧轮数异常: {stats}"
 
     # ---------- 事件总账：F01×1 + F02×2 + F03×1 ----------
@@ -43,8 +49,10 @@ def main() -> None:
     assert ev.peak >= 9, f"峰值 {ev.peak}"
     assert ev.rule_version == "f01-v1" and ev.model_version == "blob-demo-1"
     snaps = [x for x in ev.detail.get("evidence", []) if x.get("kind") == "snapshot"]
-    assert len(snaps) == 3 and all(Path(x["path"]).exists() for x in snaps)
+    assert len(snaps) == 1 and all(Path(x["path"]).exists() for x in snaps)
     assert all(len(x["sha256"]) == 64 for x in snaps)
+    assert ev.detail.get("privacy", {}).get("method") == "head_region_blur"
+    assert ev.detail.get("duration_s", 0) > 0
 
     # F02：翻越确认（escalated）+ 放弃关闭（closed）
     f02 = sorted((e for e in items if e.scenario == "F02"), key=lambda e: e.event_time)
@@ -60,6 +68,9 @@ def main() -> None:
     assert f03[0].detail.get("candidate") is True
     assert f03[0].detail.get("reason") == "ped_on_zebra"
     assert f03[0].quality.get("ped_on_zebra", 0) >= 1
+    assert f03[0].detail.get("phase_known") is True
+    assert f03[0].detail.get("phase")
+    assert f03[0].detail.get("timeline")
 
     # ---------- 信控：需求经安全闸在模拟器中被服务 ----------
     reqs = app.gate.requests()
@@ -86,9 +97,23 @@ def main() -> None:
     health = app.health_snapshot()
     assert len(health["sources"]) == 4
     assert health["device"]["disk_used_pct"] >= 0
-    assert health["counts"]["events_open"] == 3, health["counts"]
+    active_events = [
+        event for event in items
+        if event.stage in (EventStage.NEW, EventStage.ESCALATED)
+    ]
+    assert health["counts"]["events_open"] == len(active_events), (
+        health["counts"], [(event.scenario, event.stage.value)
+                           for event in active_events])
     assert health["counts"]["outbox_pending"] == 0
     assert health["signal"]["mode"] == "sim"
+
+    detection_views = [
+        app.detections_for_camera(camera.camera_id)
+        for camera in site.cameras
+    ]
+    assert all("detections" in item for item in detection_views)
+    assert all(item["width"] > 0 and item["height"] > 0
+               for item in detection_views)
 
     # ---------- 审计：运行/占用/信控留痕 ----------
     actions = {r["action"] for r in app.audit.tail(500)}

@@ -48,6 +48,14 @@ class CountDurationRule:
         self._rec_since: float | None = None
         self._cooldown_until: float = float("-inf")
 
+    def reset_timing(self) -> None:
+        """参数热更新后重新计时，避免沿用旧门限的累计时间。"""
+        self._warn_since = None
+        self._esc_since = None
+        self._rec_since = None
+        if self.phase is _Phase.IDLE:
+            self._cooldown_until = float("-inf")
+
     def update(self, ts: float, count: int) -> RuleHit | None:
         if self.phase is _Phase.IDLE:
             if ts < self._cooldown_until:
