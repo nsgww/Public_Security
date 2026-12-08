@@ -53,6 +53,6 @@ journalctl -u public-security@F01 -f
 
 ## 说明
 
-- 单元是模板形式，F04 也可直接 `systemctl enable --now public-security@F04`。
+- 单元是模板形式，也可单独操作某个实例：`systemctl enable --now public-security@F01`。
 - 服务以 `bianbu` 运行，`start.sh` 会拒绝 root，这是刻意保留的约束。
 - 修改单元后需 `systemctl daemon-reload`，`install_services.sh` 已包含。

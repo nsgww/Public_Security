@@ -1450,6 +1450,8 @@
     clearTimeout(previewRetryTimer);
     previewStreaming = false;
     sourceDisconnectedView = true;
+    detectionData = null;
+    drawDetectionCanvas();
     previewImg.removeAttribute("src");
     previewImg.style.display = "none";
     previewEmpty.textContent = "视频源已断开";
@@ -2279,7 +2281,8 @@
   }
 
   function loadDetections() {
-    if (!detectionEnabled || !previewCamera || detectionLoading ||
+    if (!detectionEnabled || !previewCamera || sourceDisconnectedView ||
+        detectionLoading ||
         document.hidden) return;
     detectionLoading = true;
     fetch("/api/detections?camera_id=" + encodeURIComponent(previewCamera), {

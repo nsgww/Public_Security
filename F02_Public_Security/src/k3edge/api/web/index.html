@@ -837,6 +837,17 @@
         <button id="model-apply" class="primary" type="button">切换模型</button>
       </div>
       <div id="model-status" class="zone-status"></div>
+      <div class="model-current">
+        <span>姿势模型 <b id="pose-model-path">-</b></span>
+        <span>文件状态 <b id="pose-model-exists">-</b></span>
+        <span>模型大小 <b id="pose-model-size">-</b></span>
+        <span>输入尺寸 <b id="pose-model-input">-</b></span>
+      </div>
+      <div class="model-row">
+        <input id="pose-model-input-path" type="text" placeholder="/var/lib/models/rtmpose-t/end2end.onnx" aria-label="姿势模型路径">
+        <button id="pose-model-apply" class="primary" type="button">切换姿势模型</button>
+      </div>
+      <div id="pose-model-status" class="zone-status"></div>
     </div>
     <div>
       <div class="image-row">
@@ -1046,6 +1057,13 @@
   var modelSelect = $("model-select");
   var modelApply = $("model-apply");
   var modelStatus = $("model-status");
+  var poseModelPath = $("pose-model-path");
+  var poseModelExists = $("pose-model-exists");
+  var poseModelSize = $("pose-model-size");
+  var poseModelInput = $("pose-model-input");
+  var poseModelInputPath = $("pose-model-input-path");
+  var poseModelApply = $("pose-model-apply");
+  var poseModelStatus = $("pose-model-status");
   var imageDetectFile = $("image-detect-file");
   var imageDetectRun = $("image-detect-run");
   var imageDetectStatus = $("image-detect-status");
@@ -1338,6 +1356,8 @@
     clearTimeout(previewRetryTimer);
     previewStreaming = false;
     sourceDisconnectedView = true;
+    detectionData = null;
+    drawDetectionCanvas();
     previewImg.removeAttribute("src");
     previewImg.style.display = "none";
     previewEmpty.textContent = "视频源已断开";
@@ -1426,11 +1446,90 @@
       });
     }).then(function (data) {
       renderModelData(data);
+      loadPoseModel();
       setModelStatus("已加载", "ok");
     }).catch(function (error) {
       setModelStatus(error.message || "模型读取失败", "bad");
     });
   }
+
+  function setPoseModelStatus(text, kind) {
+    poseModelStatus.textContent = text || "";
+    poseModelStatus.className = "zone-status" + (kind ? " " + kind : "");
+  }
+
+  function renderPoseModel(data) {
+    poseModelPath.textContent = data.path || "-";
+    poseModelExists.textContent = data.exists ? "存在" : "不存在";
+    poseModelExists.className = data.exists ? "v-ok" : "v-bad";
+    poseModelSize.textContent = data.size
+      ? Math.round(data.size / 1024 / 1024) + " MB" : "-";
+    poseModelInput.textContent = data.input_size || "-";
+    if (!poseModelInputPath.value && data.path) {
+      poseModelInputPath.value = data.path;
+    }
+  }
+
+  function loadPoseModel() {
+    var cameraId = selectedCamera || previewCamera;
+    if (!cameraId) {
+      setPoseModelStatus("没有可用点位", "bad");
+      return;
+    }
+    setPoseModelStatus("读取中");
+    fetch("/api/models/pose?camera_id=" + encodeURIComponent(cameraId), {
+      headers: { "X-Token": token }
+    }).then(function (response) {
+      return readApiJson(response, "姿势模型读取失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "姿势模型读取失败");
+        }
+        return body.data;
+      });
+    }).then(function (data) {
+      renderPoseModel(data);
+      setPoseModelStatus(data.exists ? "已加载" : "模型文件不存在",
+        data.exists ? "ok" : "bad");
+    }).catch(function (error) {
+      setPoseModelStatus(error.message || "姿势模型读取失败", "bad");
+    });
+  }
+
+  poseModelApply.addEventListener("click", function () {
+    var cameraId = selectedCamera || previewCamera;
+    var path = poseModelInputPath.value.trim();
+    if (!cameraId || !path) {
+      setPoseModelStatus("请填写姿势模型路径", "bad");
+      return;
+    }
+    setPoseModelStatus("切换中");
+    poseModelApply.disabled = true;
+    fetch("/api/models/pose?camera_id=" + encodeURIComponent(cameraId), {
+      method: "PUT",
+      headers: requestHeaders(),
+      body: JSON.stringify({
+        backend: "onnxruntime",
+        path: path,
+        input_size: Number(poseModelInput.textContent) || 640,
+        conf: 0.5,
+        persist: true
+      })
+    }).then(function (response) {
+      return readApiJson(response, "姿势模型切换失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "姿势模型切换失败");
+        }
+        return body.data;
+      });
+    }).then(function (data) {
+      renderPoseModel(data);
+      setPoseModelStatus("姿势模型已切换", "ok");
+    }).catch(function (error) {
+      setPoseModelStatus(error.message || "姿势模型切换失败", "bad");
+    }).then(function () {
+      poseModelApply.disabled = false;
+    });
+  });
 
   function toggleModelImagePanel() {
     modelImagePanel.hidden = !modelImagePanel.hidden;
@@ -2174,7 +2273,8 @@
   }
 
   function loadDetections() {
-    if (!detectionEnabled || !previewCamera || detectionLoading ||
+    if (!detectionEnabled || !previewCamera || sourceDisconnectedView ||
+        detectionLoading ||
         document.hidden) return;
     detectionLoading = true;
     fetch("/api/detections?camera_id=" + encodeURIComponent(previewCamera), {
@@ -2872,30 +2972,49 @@
       var displayTime = detail.last_ts || e.event_time;
       var operatorAck = e.ack_by && ["system", "zone_update", "threshold_changed"].indexOf(e.ack_by) < 0;
       var evidence = Array.isArray(detail.evidence) ? detail.evidence : [];
-      var actions = evidence.map(function (item) {
-        if (item.kind === "clip") {
-          var clipStatus = item.status || (item.path ? "ready" : "missing");
-          var statusLabels = {
-            pending: "录像生成中",
-            disabled: "录像未启用",
-            missing: "录像缺失",
-            failed: "录像生成失败"
-          };
-          if (clipStatus !== "ready") {
-            return '<span class="event-review" title="' +
-              esc(item.error || clipStatus) + '">' +
-              esc(statusLabels[clipStatus] || "录像不可用") + '</span>';
-          }
-          var clipLabel = item.truncated ? "看录像（截断）" : "看录像";
-          return '<button class="event-action" type="button" data-event-action="evidence" data-event-id="' +
-            esc(e.event_id) + '" data-stage="' + esc(item.stage || "") + '">' +
-            esc(clipLabel) + '</button>';
+      function evidenceStatus(item) {
+        return item.status || (item.path ? "ready" : "missing");
+      }
+      function latestReadyEvidence(items) {
+        for (var i = items.length - 1; i >= 0; i -= 1) {
+          if (evidenceStatus(items[i]) === "ready" && items[i].path) return items[i];
         }
-        var label = "看快照";
-        return '<button class="event-action" type="button" data-event-action="evidence" data-event-id="' +
-          esc(e.event_id) + '" data-stage="' + esc(item.stage || "") + '">' +
-          label + '</button>';
-      }).join("");
+        return null;
+      }
+      var clipStatusLabels = {
+        pending: "录像生成中",
+        disabled: "录像未启用",
+        missing: "录像缺失",
+        failed: "录像生成失败"
+      };
+      var snapshotItems = evidence.filter(function (item) { return item.kind !== "clip"; });
+      var clipItems = evidence.filter(function (item) { return item.kind === "clip"; });
+      var snapshotItem = latestReadyEvidence(snapshotItems);
+      var clipItem = latestReadyEvidence(clipItems);
+      var actions = "";
+      if (snapshotItem) {
+        actions += '<button class="event-action" type="button" data-event-action="evidence" data-event-id="' +
+          esc(e.event_id) + '" data-stage="' + esc(snapshotItem.stage || "") + '">看快照</button>';
+      }
+      if (clipItem) {
+        var clipLabel = clipItem.truncated ? "看录像（截断）" : "看录像";
+        actions += '<button class="event-action" type="button" data-event-action="evidence" data-event-id="' +
+          esc(e.event_id) + '" data-stage="' + esc(clipItem.stage || "") + '">' +
+          esc(clipLabel) + '</button>';
+      } else if (clipItems.length) {
+        var pendingClip = null;
+        for (var i = 0; i < clipItems.length; i += 1) {
+          if (evidenceStatus(clipItems[i]) === "pending") {
+            pendingClip = clipItems[i];
+            break;
+          }
+        }
+        var blockedClip = pendingClip || clipItems[clipItems.length - 1];
+        var blockedStatus = evidenceStatus(blockedClip);
+        actions += '<span class="event-review" title="' +
+          esc(blockedClip.error || blockedStatus) + '">' +
+          esc(clipStatusLabels[blockedStatus] || "录像不可用") + '</span>';
+      }
       actions += '<button class="event-action" type="button" data-event-action="export" data-event-id="' +
         esc(e.event_id) + '">导出证据</button>';
       if (!operatorAck && e.stage !== "closed") {

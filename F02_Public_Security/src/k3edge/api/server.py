@@ -47,7 +47,8 @@ class ApiContext:
                  preview_overlay_acquire=None, preview_overlay_release=None,
                  zones_get=None, zones_put=None,
                  sources_get=None, sources_put=None, models_get=None,
-                 models_put=None, f03_status=None,
+                 models_put=None, pose_model_get=None, f03_status=None,
+                 pose_model_put=None,
                  f03_manual_crossing=None, f03_takeover=None,
                  image_detect=None,
                  config_reload=None, f01_thresholds_get=None,
@@ -73,6 +74,8 @@ class ApiContext:
         self.sources_put = sources_put
         self.models_get = models_get
         self.models_put = models_put
+        self.pose_model_get = pose_model_get
+        self.pose_model_put = pose_model_put
         self.f03_status = f03_status
         self.f03_manual_crossing = f03_manual_crossing
         self.f03_takeover = f03_takeover
@@ -158,6 +161,56 @@ class _Handler(BaseHTTPRequestHandler):
             return None
         return path if path.is_file() else None
 
+    def _disk_evidence(self, event_id: str) -> list[dict]:
+        try:
+            root = Path(self.ctx.manager.evidence_dir).resolve()
+        except (OSError, TypeError):
+            return []
+        if not root.is_dir():
+            return []
+        found: list[dict] = []
+        try:
+            paths = sorted(root.glob(f"{event_id}.*"))
+        except OSError:
+            return []
+        for path in paths:
+            if not path.is_file():
+                continue
+            suffix = path.suffix.lower()
+            if suffix in (".jpg", ".jpeg", ".png", ".bmp", ".ppm"):
+                kind = "snapshot"
+            elif suffix in (".mp4", ".mkv", ".avi", ".mov"):
+                kind = "clip"
+            else:
+                continue
+            stage = "new"
+            tail = path.name[len(event_id) + 1:-len(suffix)]
+            if tail:
+                stage = tail
+            found.append({
+                "stage": stage,
+                "kind": kind,
+                "status": "ready",
+                "path": str(path),
+                "source": "disk",
+            })
+        return found
+
+    def _event_evidence_items(self, event) -> list[dict]:
+        items = list(event.detail.get("evidence", []) or [])
+        have = {item.get("stage") for item in items}
+        for item in self._disk_evidence(event_id=event.event_id):
+            if item.get("stage") not in have:
+                items.append(item)
+                have.add(item.get("stage"))
+        return items
+
+    def _event_with_evidence(self, event) -> dict:
+        data = event.to_dict()
+        data.setdefault("detail", {})["evidence"] = (
+            self._event_evidence_items(event))
+        return data
+
     @staticmethod
     def _export_source_uri(value: str) -> str:
         try:
@@ -192,6 +245,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         item = next((entry for entry in ev.detail.get("evidence", [])
                      if entry.get("stage") == stage), None)
+        if item is None:
+            item = next((entry for entry in self._disk_evidence(event_id)
+                         if entry.get("stage") == stage), None)
         path = self._evidence_path(item) if item else None
         if path is None:
             self._err("E_EVIDENCE_NOT_FOUND", "evidence_not_found", 404)
@@ -219,7 +275,7 @@ class _Handler(BaseHTTPRequestHandler):
 
         evidence_files = []
         evidence_paths = []
-        for index, item in enumerate(ev.detail.get("evidence", []), start=1):
+        for index, item in enumerate(self._event_evidence_items(ev), start=1):
             path = self._evidence_path(item)
             if path is None:
                 continue
@@ -398,7 +454,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._ok({
                 "total": total, "page": page, "page_size": page_size,
                 "total_pages": (total + page_size - 1) // page_size,
-                "items": [e.to_dict() for e in items],
+                "items": [self._event_with_evidence(e) for e in items],
             })
             return
         if path.startswith("/api/events/") and path.endswith("/evidence"):
@@ -416,7 +472,7 @@ class _Handler(BaseHTTPRequestHandler):
             if ev is None:
                 self._err("E_NOT_FOUND", "event_not_found", 404)
             else:
-                self._ok(ev.to_dict())
+                self._ok(self._event_with_evidence(ev))
             return
         if path == "/api/signal/readback":
             if self._require_any_role() is None:
@@ -512,6 +568,18 @@ class _Handler(BaseHTTPRequestHandler):
             except KeyError as exc:
                 self._err("E_NOT_FOUND", str(exc), 404)
             return
+        if path == "/api/models/pose":
+            if self._require_any_role() is None:
+                return
+            if not callable(self.ctx.pose_model_get):
+                self._err("E_MODELS_NOT_READY", "models_not_ready", 404)
+                return
+            camera_id = qs.get("camera_id", [""])[0]
+            try:
+                self._ok(self.ctx.pose_model_get(camera_id))
+            except KeyError as exc:
+                self._err("E_NOT_FOUND", str(exc), 404)
+            return
         if path == "/api/sources":
             try:
                 self.ctx.auth.require(self._token(), "admin", "config")
@@ -543,6 +611,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/models":
             self._put_model()
+            return
+        if path == "/api/models/pose":
+            self._put_pose_model()
             return
         if path not in ("/api/zones", "/api/sources", "/api/thresholds"):
             self._err("E_NOT_FOUND", "route_not_found", 404)
@@ -626,6 +697,31 @@ class _Handler(BaseHTTPRequestHandler):
         body = self._body()
         try:
             data = self.ctx.models_put(camera_id, body)
+        except KeyError as exc:
+            self._err("E_NOT_FOUND", str(exc), 404)
+            return
+        except ValueError as exc:
+            self._err("E_BAD_MODEL", str(exc), 400)
+            return
+        except (OSError, RuntimeError) as exc:
+            self._err("E_MODEL_SWITCH", str(exc), 500)
+            return
+        self._ok(data)
+
+    def _put_pose_model(self) -> None:
+        try:
+            self.ctx.auth.require(self._token(), "admin", "config")
+        except AuthError as e:
+            self._err("E_UNAUTHORIZED", str(e), 401)
+            return
+        if not callable(self.ctx.pose_model_put):
+            self._err("E_MODELS_NOT_READY", "models_not_ready", 404)
+            return
+        qs = parse_qs(urlparse(self.path).query)
+        camera_id = qs.get("camera_id", [""])[0]
+        body = self._body()
+        try:
+            data = self.ctx.pose_model_put(camera_id, body)
         except KeyError as exc:
             self._err("E_NOT_FOUND", str(exc), 404)
             return

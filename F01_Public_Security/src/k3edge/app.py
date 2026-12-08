@@ -287,7 +287,19 @@ class EdgeApp:
                     key for key, active in
                     pipe.get("_device_alerts", {}).items() if active),
             })
-            source.update(self._det_stats.get(camera_id, {}))
+            if source.get("source_type") == "none" or source.get("state") == "disconnected":
+                source.update({
+                    "detections_last": 0,
+                    "person_count": 0,
+                    "vehicle_count": 0,
+                    "non_motor_count": 0,
+                    "excluded_last": 0,
+                    "inference_ms": 0.0,
+                    "inference_error": "",
+                    "detected_at": "",
+                })
+            else:
+                source.update(self._det_stats.get(camera_id, {}))
             source.update(self.preview.stats(camera_id))
         return snapshot
 
@@ -297,6 +309,16 @@ class EdgeApp:
             self.site.cameras[0] if self.site.cameras else None)
         if camera is None:
             raise KeyError(f"camera_not_found: {camera_id}")
+        if camera.source == "none":
+            return {
+                "camera_id": camera.camera_id,
+                "width": camera.width,
+                "height": camera.height,
+                "detections": [],
+                "age_ms": None,
+                "stale": True,
+                "model_version": self.detector.model_version,
+            }
         with self._detection_lock:
             item = self._latest_detections.get(camera.camera_id)
             if item is None:
@@ -1273,6 +1295,8 @@ class EdgeApp:
     def process_frame(self, pipe, frame: Frame, source=None) -> None:
         source = source or pipe["source"]
         st = source.status()
+        if st.get("source") == "none" or st.get("state") == "disconnected":
+            return
         now_mono = time.monotonic()
         self._update_source_anomaly(pipe, st, now_mono, frame.ts)
         if st.get("state") == "ok" and pipe.get("_last_state") == "reconnecting":

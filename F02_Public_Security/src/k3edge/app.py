@@ -19,7 +19,8 @@ import numpy as np
 from .api import ApiContext, ApiServer
 from .api.preview import PreviewStore
 from .config.models import SiteCfg, ZoneCfg
-from .config.model_overrides import normalize_detector, save_model_override
+from .config.model_overrides import (
+    normalize_detector, normalize_pose, save_model_override, save_pose_override)
 from .config.sources import normalize_source, save_source_override
 from .config.thresholds import save_threshold_override
 from .config.versions import load_for_hot_reload
@@ -295,7 +296,19 @@ class EdgeApp:
                 "overlap_groups": groups,
                 "overlap_hint": "画面区域重叠，人数可能重复" if groups else "",
             })
-            source.update(self._det_stats.get(camera_id, {}))
+            if source.get("source_type") == "none" or source.get("state") == "disconnected":
+                source.update({
+                    "detections_last": 0,
+                    "person_count": 0,
+                    "vehicle_count": 0,
+                    "non_motor_count": 0,
+                    "excluded_last": 0,
+                    "inference_ms": 0.0,
+                    "inference_error": "",
+                    "detected_at": "",
+                })
+            else:
+                source.update(self._det_stats.get(camera_id, {}))
             source.update(self.preview.stats(camera_id))
         return snapshot
 
@@ -305,6 +318,16 @@ class EdgeApp:
             self.site.cameras[0] if self.site.cameras else None)
         if camera is None:
             raise KeyError(f"camera_not_found: {camera_id}")
+        if camera.source == "none":
+            return {
+                "camera_id": camera.camera_id,
+                "width": camera.width,
+                "height": camera.height,
+                "detections": [],
+                "age_ms": None,
+                "stale": True,
+                "model_version": self.detector.model_version,
+            }
         with self._detection_lock:
             item = self._latest_detections.get(camera.camera_id)
             if item is None:
@@ -475,6 +498,46 @@ class EdgeApp:
             "current": current,
             "available": self._available_models(),
         }
+
+    def pose_model_for_camera(self, camera_id: str = "") -> dict:
+        camera = self.site.camera(camera_id) if camera_id else (
+            self.site.cameras[0] if self.site.cameras else None)
+        if camera is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        configured = dict(self.site.models.get("pose", {}) or {})
+        path = str(configured.get("path", ""))
+        model_file = Path(path) if path else None
+        exists = bool(model_file and model_file.is_file())
+        size = model_file.stat().st_size if exists else 0
+        return {
+            "camera_id": camera.camera_id,
+            "backend": configured.get("backend", "onnxruntime"),
+            "path": path,
+            "exists": exists,
+            "size": size,
+            "input_size": int(configured.get("input_size", 640)),
+            "conf": float(configured.get("conf", 0.5)),
+        }
+
+    def update_pose_model(self, camera_id: str, raw: dict) -> dict:
+        camera = self.site.camera(camera_id) if camera_id else (
+            self.site.cameras[0] if self.site.cameras else None)
+        if camera is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        clean = normalize_pose(raw)
+        model_path = Path(clean["path"])
+        if not model_path.is_file():
+            raise ValueError(f"姿势模型文件不存在: {model_path}")
+        persist = raw.get("persist", True)
+        if persist and self.config_path:
+            save_pose_override(self.config_path, self.site.site_id, clean)
+        with self._model_lock:
+            self.site.models.setdefault("pose", {}).update(clean)
+        self.audit.log(
+            "api", "pose_model_switch", camera_id=camera.camera_id,
+            model_path=clean["path"], input_size=clean["input_size"],
+            conf=clean["conf"], persisted=bool(persist and self.config_path))
+        return self.pose_model_for_camera(camera.camera_id)
 
     def update_model(self, camera_id: str, raw: dict) -> dict:
         camera = self.site.camera(camera_id) if camera_id else (
@@ -679,6 +742,8 @@ class EdgeApp:
                           sources_put=self.update_source,
                           models_get=self.models_for_camera,
                           models_put=self.update_model,
+                          pose_model_get=self.pose_model_for_camera,
+                          pose_model_put=self.update_pose_model,
                           f03_status=self.f03_status,
                           f03_manual_crossing=self.f03_manual_crossing,
                           f03_takeover=self.f03_takeover,
@@ -1165,6 +1230,8 @@ class EdgeApp:
     def process_frame(self, pipe, frame: Frame, source=None) -> None:
         source = source or pipe["source"]
         st = source.status()
+        if st.get("source") == "none" or st.get("state") == "disconnected":
+            return
         if st.get("state") == "ok" and pipe.get("_last_state") == "reconnecting":
             pipe["tracker"] = _build_tracker(
                 pipe["camera"], [sc for sc, _ in pipe["rules"]])
