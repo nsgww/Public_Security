@@ -10,6 +10,8 @@ from typing import Any
 
 import numpy as np
 
+from ..config.roles import role_model_file
+
 FACE_MODEL = "/var/lib/models/face/yolov5n-face_320_cut.q.onnx"
 PLATE_MODEL = "/var/lib/models/plate/plate_trunc.q.onnx"
 _FACE_ANCHORS = (
@@ -104,11 +106,13 @@ def _restore_boxes(boxes: np.ndarray, scale: float, dx: int, dy: int,
 class SensitiveRegionDetector:
     """单线程、最新帧优先的人脸和车牌检测器。"""
 
-    def __init__(self, face_model: str = FACE_MODEL,
-                 plate_model: str = PLATE_MODEL, conf: float = 0.35,
+    def __init__(self, face_model: str = "",
+                 plate_model: str = "", conf: float = 0.35,
                  iou: float = 0.45, max_age_s: float = 1.0):
-        self.face_model = face_model
-        self.plate_model = plate_model
+        self.face_model = (
+            face_model or role_model_file("cv-face") or FACE_MODEL)
+        self.plate_model = (
+            plate_model or role_model_file("cv-plate") or PLATE_MODEL)
         self.conf = float(conf)
         self.iou = float(iou)
         self.max_age_s = float(max_age_s)
@@ -118,6 +122,11 @@ class SensitiveRegionDetector:
         self._results: dict[
             str, dict[str, tuple[float, list[PrivacyDetection]]]
         ] = {}
+        self._model_paths = {
+            "face": self.face_model,
+            "plate": self.plate_model,
+        }
+        self._initialized: set[str] = set()
         self._models: dict[str, dict[str, Any]] = {
             "face": {"loaded": False, "provider": "", "error": ""},
             "plate": {"loaded": False, "provider": "", "error": ""},
@@ -125,6 +134,21 @@ class SensitiveRegionDetector:
         self._thread = threading.Thread(
             target=self._worker, name="privacy-detector", daemon=True)
         self._thread.start()
+
+    def reconfigure(self, face_model: str = "",
+                    plate_model: str = "") -> None:
+        with self._lock:
+            if face_model:
+                self.face_model = face_model
+                self._model_paths["face"] = face_model
+            if plate_model:
+                self.plate_model = plate_model
+                self._model_paths["plate"] = plate_model
+            self._initialized.clear()
+            self._results.clear()
+            for name in ("face", "plate"):
+                self._models[name] = {
+                    "loaded": False, "provider": "", "error": ""}
 
     def submit(self, camera_id: str, image, kinds: set[str]) -> bool:
         """复制并提交当前帧；队列满时丢弃旧帧，调用方永不等待。"""
@@ -243,8 +267,6 @@ class SensitiveRegionDetector:
 
     def _worker(self) -> None:
         sessions = {"face": None, "plate": None}
-        initialized: set[str] = set()
-        paths = {"face": self.face_model, "plate": self.plate_model}
         detectors = {
             "face": self._detect_face,
             "plate": self._detect_plate,
@@ -260,9 +282,10 @@ class SensitiveRegionDetector:
             for name in ("face", "plate"):
                 if name not in kinds:
                     continue
-                if name not in initialized:
-                    sessions[name] = self._load_model(name, paths[name])
-                    initialized.add(name)
+                if name not in self._initialized:
+                    sessions[name] = self._load_model(
+                        name, self._model_paths[name])
+                    self._initialized.add(name)
                 session = sessions[name]
                 if session is None:
                     continue

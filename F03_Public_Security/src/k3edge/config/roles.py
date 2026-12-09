@@ -20,7 +20,11 @@ RUNTIME_ROOT = os.environ.get(
 ROLE_ALIASES = {
     "cv-counts": ("cv-counts", "cv-detetion", "cv-detection"),
     "cv-yolo": ("cv-yolo",),
+    "cv-yolo-f02": ("cv-yolo-f02", "cv-yolo"),
+    "cv-yolo-f03": ("cv-yolo-f03", "cv-yolo"),
     "cv-pose": ("cv-pose",),
+    "cv-face": ("cv-face", "cv-privacy-face", "face"),
+    "cv-plate": ("cv-plate", "cv-privacy-plate", "plate"),
 }
 
 
@@ -30,16 +34,28 @@ def service_roles(site) -> list[str]:
     roles: list[str] = []
     if "F01" in scenarios:
         roles.append("cv-counts")
-    if scenarios & {"F02", "F03", "F04"}:
-        roles.append("cv-yolo")
     if "F02" in scenarios:
-        roles.append("cv-pose")
+        roles.extend(("cv-yolo-f02", "cv-pose"))
+    elif "F03" in scenarios:
+        roles.append("cv-yolo-f03")
+    elif "F04" in scenarios:
+        roles.append("cv-yolo")
+    if scenarios & {"F01", "F02", "F03"}:
+        roles.append("cv-face")
+    if scenarios & {"F02", "F03"}:
+        roles.append("cv-plate")
     return roles
 
 
 def detector_role(site) -> str:
-    return "cv-counts" if "F01" in {sc.scenario for sc in site.scenarios} \
-        else "cv-yolo"
+    scenarios = {sc.scenario for sc in site.scenarios}
+    if "F01" in scenarios:
+        return "cv-counts"
+    if "F02" in scenarios:
+        return "cv-yolo-f02"
+    if "F03" in scenarios:
+        return "cv-yolo-f03"
+    return "cv-yolo"
 
 
 def load_current_roles() -> dict:

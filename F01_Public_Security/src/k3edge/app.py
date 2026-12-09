@@ -592,7 +592,7 @@ class EdgeApp:
         if not model_file:
             raise ValueError(
                 f"role {role} 模型不可用: {runtime_path or 'current-roles.json 未配置'}")
-        if role in ("cv-yolo", "cv-counts"):
+        if role == "cv-counts" or role.startswith("cv-yolo"):
             configured = dict(self.site.models.get("detector", {}) or {})
             from .perception.onnx_yolo import OnnxYoloDetector
             new_detector = OnnxYoloDetector(
@@ -610,7 +610,7 @@ class EdgeApp:
                 "api", "model_reload", role=role, runtime_path=runtime_path,
                 model_path=model_file,
                 model_version=new_detector.model_version)
-        else:  # cv-pose
+        elif role == "cv-pose":
             with self._model_lock:
                 pose_cfg = self.site.models.setdefault("pose", {})
                 pose_cfg["path"] = model_file
@@ -618,6 +618,18 @@ class EdgeApp:
                 pose_cfg["role"] = role
             self.audit.log(
                 "api", "pose_model_reload", role=role,
+                runtime_path=runtime_path, model_path=model_file)
+        elif role in ("cv-face", "cv-plate"):
+            key = "face_model" if role == "cv-face" else "plate_model"
+            privacy_cfg = self.site.models.setdefault("privacy", {})
+            privacy_cfg[key] = model_file
+            privacy_cfg[f"{role}_runtime_path"] = runtime_path
+            kwargs = (
+                {"face_model": model_file} if role == "cv-face"
+                else {"plate_model": model_file})
+            self.privacy_detector.reconfigure(**kwargs)
+            self.audit.log(
+                "api", "privacy_model_reload", role=role,
                 runtime_path=runtime_path, model_path=model_file)
         configured = dict(self.site.models.get("detector", {}) or {})
         return {

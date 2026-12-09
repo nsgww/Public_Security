@@ -16,6 +16,17 @@ RUNTIME_ROOT = os.environ.get(
     "K3_RUNTIME_ROOT",
     "/app/lg-store/database/models/runtime")
 
+# OpenStore 现网 role 名存在拼写差异（cv-detetion），按文档名做别名兼容。
+ROLE_ALIASES = {
+    "cv-counts": ("cv-counts", "cv-detetion", "cv-detection"),
+    "cv-yolo": ("cv-yolo",),
+    "cv-yolo-f02": ("cv-yolo-f02", "cv-yolo"),
+    "cv-yolo-f03": ("cv-yolo-f03", "cv-yolo"),
+    "cv-pose": ("cv-pose",),
+    "cv-face": ("cv-face", "cv-privacy-face", "face"),
+    "cv-plate": ("cv-plate", "cv-privacy-plate", "plate"),
+}
+
 
 def service_roles(site) -> list[str]:
     """按场景集合返回本服务关心的 OpenStore role。"""
@@ -23,16 +34,28 @@ def service_roles(site) -> list[str]:
     roles: list[str] = []
     if "F01" in scenarios:
         roles.append("cv-counts")
-    if scenarios & {"F02", "F03", "F04"}:
-        roles.append("cv-yolo")
     if "F02" in scenarios:
-        roles.append("cv-pose")
+        roles.extend(("cv-yolo-f02", "cv-pose"))
+    elif "F03" in scenarios:
+        roles.append("cv-yolo-f03")
+    elif "F04" in scenarios:
+        roles.append("cv-yolo")
+    if scenarios & {"F01", "F02", "F03"}:
+        roles.append("cv-face")
+    if scenarios & {"F02", "F03"}:
+        roles.append("cv-plate")
     return roles
 
 
 def detector_role(site) -> str:
-    return "cv-counts" if "F01" in {sc.scenario for sc in site.scenarios} \
-        else "cv-yolo"
+    scenarios = {sc.scenario for sc in site.scenarios}
+    if "F01" in scenarios:
+        return "cv-counts"
+    if "F02" in scenarios:
+        return "cv-yolo-f02"
+    if "F03" in scenarios:
+        return "cv-yolo-f03"
+    return "cv-yolo"
 
 
 def load_current_roles() -> dict:
@@ -45,15 +68,19 @@ def load_current_roles() -> dict:
 
 
 def role_runtime_path(role: str) -> str:
-    info = load_current_roles().get(role)
-    path = ""
-    if isinstance(info, dict):
-        path = str(info.get("runtimePath", "") or "").strip()
-    if not path:
-        current = Path(RUNTIME_ROOT) / role / "current"
-        if current.exists():
-            path = str(current)
-    return path
+    roles = load_current_roles()
+    for candidate in ROLE_ALIASES.get(role, (role,)):
+        info = roles.get(candidate)
+        path = ""
+        if isinstance(info, dict):
+            path = str(info.get("runtimePath", "") or "").strip()
+        if not path:
+            current = Path(RUNTIME_ROOT) / candidate / "current"
+            if current.exists():
+                path = str(current)
+        if path:
+            return path
+    return ""
 
 
 def resolve_model_file(runtime_path: str) -> str:
