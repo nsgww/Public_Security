@@ -48,6 +48,7 @@ from .notify import Outbox
 from .onvif import OnvifClient, discover as discover_onvif
 from .perception.detector import BlobDetector, Detector
 from .perception.overlay import annotate_detections
+from .perception.privacy_detector import SensitiveRegionDetector
 from .perception.tracker import CentroidTracker
 from .platform import AuditLog, Auth, HealthMonitor, TimeAuthority
 from .rules.engine import RuleHit
@@ -298,6 +299,7 @@ class EdgeApp:
 
         # 感知与规则：一路摄像机一条流水线
         self.detector: Detector = detector or build_detector(site)
+        self.privacy_detector = SensitiveRegionDetector()
         if "cv-pose" in service_roles(site):
             pose_file = role_model_file("cv-pose")
             if pose_file:
@@ -400,6 +402,7 @@ class EdgeApp:
                 "record_stream": self.clip_recorder.status(camera_id),
                 "overlap_groups": groups,
                 "overlap_hint": "画面区域重叠，人数可能重复" if groups else "",
+                "privacy_detection": self.privacy_detector.status(camera_id),
             })
             if source.get("source_type") == "none" or source.get("state") == "disconnected":
                 source.update({
@@ -1671,6 +1674,7 @@ class EdgeApp:
         st = source.status()
         if st.get("source") == "none" or st.get("state") == "disconnected":
             return
+        camera_id = pipe["camera"].camera_id
         now_mono = time.monotonic()
         self._update_source_anomaly(pipe, st, now_mono, frame.ts)
         if st.get("state") == "ok" and pipe.get("_last_state") == "reconnecting":
@@ -1701,11 +1705,21 @@ class EdgeApp:
                 frame.ts, source_state="ok")
         started = time.perf_counter()
         dets = self.detector.detect(frame.image)
-        camera_id = pipe["camera"].camera_id
+        privacy_kinds = set()
+        if any(det.cls is ObjClass.PERSON for det in dets):
+            privacy_kinds.add("face")
+        if any(det.cls in (ObjClass.VEHICLE, ObjClass.NON_MOTOR)
+               for det in dets):
+            privacy_kinds.add("plate")
+        if privacy_kinds:
+            self.privacy_detector.submit(
+                camera_id, frame.image, privacy_kinds)
+        privacy_regions = self.privacy_detector.regions(camera_id)
+        privacy_detections = list(dets) + privacy_regions
         privacy_frame, _ = protect_privacy(
-            frame.image, dets, policy="strict")
+            frame.image, privacy_detections, policy="balanced")
         self.clips.push(camera_id, frame.ts, privacy_frame)
-        pipe["_privacy_detections"] = dets
+        pipe["_privacy_detections"] = privacy_detections
         visible_dets, excluded_count = self._apply_f01_exclusions(
             camera_id, dets)
         pipe["_detections"] = visible_dets
@@ -1761,7 +1775,7 @@ class EdgeApp:
             scenario.scenario == "F02"
             for scenario, _ in pipe["rules"])
         tracks = pipe["tracker"].update(
-            frame.ts, dets, include_coasting=include_coasting)
+            frame.ts, visible_dets, include_coasting=include_coasting)
         with self._rules_lock:
             rules = list(pipe["rules"])
         for sc, rule in rules:
@@ -1840,6 +1854,7 @@ class EdgeApp:
         return stats
 
     def close(self) -> None:
+        self.privacy_detector.close()
         self.replays.close()
         self.gate.close()
         self.time_authority.close()

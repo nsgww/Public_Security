@@ -366,14 +366,18 @@ class EventManager:
         regions = []
         if image is not None:
             image, regions = protect_privacy(
-                image, detections, policy="strict")
+                image, detections, policy="balanced")
         privacy_processed = image is not None
         privacy_applied = bool(regions)
         ev.detail["privacy"] = {
             "processed": privacy_processed,
             "applied": privacy_applied,
-            "policy": "strict",
+            "policy": "balanced",
             "regions": regions,
+            "dedicated_regions": [
+                region for region in regions
+                if region.get("kind") in ("face", "plate")
+            ],
         }
         path, digest = save_snapshot(image, self.evidence_dir, ev.event_id, tag)
         if path:

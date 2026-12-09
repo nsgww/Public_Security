@@ -13,6 +13,8 @@ _VEHICLE = {ObjClass.VEHICLE, "vehicle"}
 _NON_MOTOR = {
     ObjClass.NON_MOTOR, "non_motor", "non-motor", "bicycle", "motorcycle",
 }
+_FACE = {"face"}
+_PLATE = {"plate"}
 
 
 def _pixelate(image: np.ndarray, box: tuple[int, int, int, int],
@@ -55,7 +57,7 @@ def _box_from_detection(detection: Any, width: int, height: int):
 
 def protect_privacy(image, detections, policy: str = "strict",
                     min_box_px: int = 2):
-    """返回 ``(脱敏副本, 区域列表)``，支持人员、车辆和非机动车。"""
+    """返回脱敏副本；balanced 以专用框为主、主检测局部框为保底。"""
     if image is None:
         return image, []
     if policy not in ("strict", "balanced"):
@@ -73,6 +75,10 @@ def protect_privacy(image, detections, policy: str = "strict",
             kind = "vehicle"
         elif cls in _NON_MOTOR:
             kind = "non_motor"
+        elif cls in _FACE:
+            kind = "face"
+        elif cls in _PLATE:
+            kind = "plate"
         else:
             continue
         box = _box_from_detection(detection, width, height)
@@ -81,13 +87,10 @@ def protect_privacy(image, detections, policy: str = "strict",
         left, top, right, bottom = box
         if right - left < min_box_px or bottom - top < min_box_px:
             continue
-        if policy == "balanced":
+        if policy == "balanced" and kind not in ("face", "plate"):
             box_height = bottom - top
             if kind == "person":
-                padding = max(2, int(round(box_height * 0.06)))
                 bottom = min(bottom, top + int(round(box_height * 0.42)))
-                left, right = max(0, left - padding), min(width, right + padding)
-                top = max(0, top - padding)
             else:
                 top = top + int(round(box_height * 0.55))
         protected_box = (left, top, right, bottom)
