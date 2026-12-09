@@ -3218,8 +3218,10 @@
           esc(e.event_id) + '" data-stage="' + esc(clipItem.stage || "") +
           '" data-kind="clip">查看录像</button>'
         : "";
-      action += '<button class="event-action" type="button" data-event-action="export" data-event-id="' +
-        esc(e.event_id) + '">导出证据</button>';
+      if (snapshotItem || clipItem) {
+        action += '<button class="event-action" type="button" data-event-action="export" data-event-id="' +
+          esc(e.event_id) + '">导出证据</button>';
+      }
       action += !operatorAck && e.stage !== "closed"
         ? '<button class="event-action primary" type="button" data-event-action="ack" data-event-id="' +
           esc(e.event_id) + '">确认处置</button>' +

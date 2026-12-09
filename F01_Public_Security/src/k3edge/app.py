@@ -1576,6 +1576,12 @@ class EdgeApp:
                                now_mono: float, ts: float) -> None:
         state = str(status.get("state", "unknown")).lower()
         source_type = pipe["camera"].source
+        # source=none 表示操作员主动断开，不属于设备故障。
+        if source_type == "none":
+            pipe.pop("_source_unavailable_since", None)
+            self._set_device_anomaly(
+                pipe, "source_unavailable", False, ts, source_state=state)
+            return
         # A finite offline-video replay ending is expected, not a camera fault.
         if source_type in ("file", "synthetic") and state == "exhausted":
             pipe.pop("_source_unavailable_since", None)

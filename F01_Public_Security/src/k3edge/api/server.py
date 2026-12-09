@@ -323,8 +323,12 @@ class _Handler(BaseHTTPRequestHandler):
                 "E_REASON_REQUIRED", "evidence_export_reason_required", 400)
             return
         evidence_files, evidence_paths = [], []
-        for index, item in enumerate(
-                self._event_evidence_items(event), start=1):
+        evidence_items = self._event_evidence_items(event)
+        if not evidence_items:
+            self._err(
+                "E_EVIDENCE_NOT_FOUND", "evidence_not_found", 404)
+            return
+        for index, item in enumerate(evidence_items, start=1):
             if not self._privacy_verified(item):
                 continue
             path = self._evidence_path(item)

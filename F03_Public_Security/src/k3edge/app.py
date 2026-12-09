@@ -1667,7 +1667,14 @@ class EdgeApp:
     def _update_source_anomaly(self, pipe: dict, status: dict,
                                now_mono: float, ts: float) -> None:
         state = str(status.get("state", "unknown")).lower()
-        if pipe["camera"].source in ("file", "synthetic") and state == "exhausted":
+        source_type = pipe["camera"].source
+        # source=none 表示操作员主动断开，不属于设备故障。
+        if source_type == "none":
+            pipe.pop("_source_unavailable_since", None)
+            self._set_device_anomaly(
+                pipe, "source_unavailable", False, ts, source_state=state)
+            return
+        if source_type in ("file", "synthetic") and state == "exhausted":
             pipe.pop("_source_unavailable_since", None)
             return
         if state == "ok":

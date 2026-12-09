@@ -3287,8 +3287,10 @@
           esc(blockedClip.error || blockedStatus) + '">' +
           esc(clipStatusLabels[blockedStatus] || "录像不可用") + '</span>';
       }
-      actions += '<button class="event-action" type="button" data-event-action="export" data-event-id="' +
-        esc(e.event_id) + '">导出证据</button>';
+      if (snapshotItem || clipItem) {
+        actions += '<button class="event-action" type="button" data-event-action="export" data-event-id="' +
+          esc(e.event_id) + '">导出证据</button>';
+      }
       if (!operatorAck && e.stage !== "closed") {
         actions += '<button class="event-action primary" type="button" data-event-action="ack" data-event-id="' +
           esc(e.event_id) + '">确认处置</button>';
