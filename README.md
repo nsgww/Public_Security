@@ -55,6 +55,57 @@ python3 scripts/custom_detect_probe.py --video /opt/Public_Security/data/fence-d
 - WebUI“区域标定”使用 `GET/PUT /api/zones`；保存需 admin/config 令牌，区域覆盖写入配置旁的 `.zones.json`
 - WebUI“视频接入”使用 `GET/PUT /api/sources` 和 `POST /api/sources/upload`；支持 RTSP、离线视频热切换及主动断开，覆盖写入 `.sources.json`
 
+## 视频源与离线视频
+
+`/api/sources` 返回的是当前保存并生效的视频源配置，不一定是视频原始参数。
+`/api/sources/upload` 返回上传后的板端绝对路径，前端把它作为 `source=file` 的 `uri`。
+
+离线视频请求体示例：
+
+```json
+{
+  "source": "file",
+  "uri": "/opt/Public_Security/data/uploads/videos/test.mp4",
+  "width": 704,
+  "height": 576,
+  "fps": 10
+}
+```
+
+字段规则：
+
+| 字段 | 规则 |
+| --- | --- |
+| `width/height` | `0,0` 表示保持原视频分辨率；大于 0 时 ffmpeg 缩放到指定尺寸；范围为 0..4096 |
+| `fps` | 离线视频分析抽帧率，范围 1..30；默认建议 10 |
+
+注意：`width/height` 必须同时为 `0` 或同时大于 `0`。如果只填一个、超出范围或
+`fps` 非法，保存接口会返回 `400 E_BAD_REQUEST`，视频源不会切换，页面会表现为不显示。
+当前 WebUI 默认会发送 `704×576 / 10fps`，可用于大多数演示；上传视频不需要用户必须修改分辨率。
+
+RTSP 建议配置为“子码流分析、主码流录像”：
+
+```json
+{
+  "source": "rtsp",
+  "inference_stream": {
+    "uri": "rtsp://192.168.1.82:554/Streaming/Channels/102",
+    "width": 704,
+    "height": 576,
+    "fps": 10
+  },
+  "record_stream": {
+    "uri": "rtsp://192.168.1.82:554/Streaming/Channels/101",
+    "width": 1920,
+    "height": 1080,
+    "fps": 25
+  }
+}
+```
+
+当 `record_stream.uri` 与 `inference_stream.uri` 相同，后端会跳过重复主码流录像进程，
+避免同一路 RTSP 被拉两次；若两者不同，则分析使用子码流、事件录像优先复用主码流。
+
 ## 本地开发（Windows 编码机）
 
 ```bash
