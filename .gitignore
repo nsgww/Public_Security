@@ -23,3 +23,10 @@ __pycache__/
 *.log
 .edge-check/
 .edge-webrtc/
+
+# Model weights are provisioned separately on the target device.
+*.onnx
+*.pt
+*.pth
+*.gguf
+*.engine
