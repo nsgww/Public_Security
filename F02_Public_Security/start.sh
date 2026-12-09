@@ -3,11 +3,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PID_FILE="$ROOT/data/demo.pid"
 LOG_FILE="$ROOT/data/demo.log"
-DEFAULT_PYTHON="$ROOT/../.venv/bin/python"
+DEFAULT_PYTHON="/opt/envs/Public_Security/bin/python"
 if [ ! -x "$DEFAULT_PYTHON" ]; then
   DEFAULT_PYTHON="python3"
 fi
 PYTHON_BIN="${K3_PYTHON:-$DEFAULT_PYTHON}"
+if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
+  PYTHON_BIN="python3"
+fi
 mkdir -p "$ROOT/data"
 cd "$ROOT"
 

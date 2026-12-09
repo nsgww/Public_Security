@@ -12,7 +12,7 @@ cd /opt/Public_Security
 sudo bash deploy/one_click_deploy.sh
 ```
 
-脚本会创建共享虚拟环境 `/opt/Public_Security/.venv`，并启用
+脚本会创建共享虚拟环境 `/opt/envs/Public_Security`，并启用
 `--system-site-packages` 继承板端厂商提供的 `onnxruntime` 和
 `spacemit_ort`。随后安装 `deploy/requirements-runtime.txt`、校验
 `ffmpeg/ffprobe`、ONNX Runtime 和执行提供器，最后注册并启动服务。

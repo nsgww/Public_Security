@@ -21,7 +21,7 @@ Group=bianbu
 WorkingDirectory=/opt/Public_Security/%i_Public_Security
 
 Environment=PYTHONUNBUFFERED=1
-Environment=K3_PYTHON=/opt/Public_Security/.venv/bin/python
+Environment=K3_PYTHON=/opt/envs/Public_Security/bin/python
 EnvironmentFile=-/opt/Public_Security/deploy/%i.env
 
 ExecStart=/bin/bash /opt/Public_Security/%i_Public_Security/start.sh run
