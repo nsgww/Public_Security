@@ -85,6 +85,13 @@ class EventManager:
             if key and key not in self._by_key:
                 self._by_key[key] = ev.event_id
 
+    def has_open_key(self, key: str) -> bool:
+        """Check whether an event association is still active."""
+        event_id = self._by_key.get(str(key))
+        ev = self.store.get(event_id) if event_id else None
+        return ev is not None and ev.stage in (
+            EventStage.NEW, EventStage.ESCALATED)
+
     def _record_time_info(self, ev: Event) -> None:
         if self._time_info_cb is None:
             return
