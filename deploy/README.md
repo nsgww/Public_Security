@@ -16,6 +16,8 @@ sudo bash deploy/one_click_deploy.sh
 `--system-site-packages` 继承板端厂商提供的 `onnxruntime` 和
 `spacemit_ort`。随后安装 `deploy/requirements-runtime.txt`、校验
 `ffmpeg/ffprobe`、ONNX Runtime 和执行提供器，最后注册并启动服务。
+若系统缺少 `ensurepip/venv`，脚本会通过 apt 自动安装当前 Python
+版本对应的 `pythonX.Y-venv`，并清理失败遗留的半成品环境。
 
 重建虚拟环境：
 

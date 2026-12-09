@@ -50,12 +50,37 @@ command -v "$PYTHON" >/dev/null 2>&1 || {
   exit 1
 }
 
+ensure_venv_support() {
+  if "$PYTHON" -c 'import ensurepip, venv' >/dev/null 2>&1; then
+    return
+  fi
+  command -v apt-get >/dev/null 2>&1 || {
+    echo "Python 缺少 ensurepip/venv，且系统没有 apt-get" >&2
+    exit 1
+  }
+  local py_version package
+  py_version="$("$PYTHON" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")')"
+  package="python${py_version}-venv"
+  echo "==> 安装虚拟环境组件: $package"
+  apt-get update
+  if ! apt-get install -y "$package"; then
+    echo "未找到 $package，回退安装 python3-venv"
+    apt-get install -y python3-venv
+  fi
+  "$PYTHON" -c 'import ensurepip, venv' >/dev/null 2>&1 || {
+    echo "安装后 Python 仍缺少 ensurepip/venv" >&2
+    exit 1
+  }
+}
+
 for command_name in curl ffmpeg ffprobe; do
   command -v "$command_name" >/dev/null 2>&1 || {
     echo "缺少系统命令: $command_name" >&2
     exit 1
   }
 done
+
+ensure_venv_support
 
 for project in $PROJECTS; do
   [ -f "$ROOT/${project}_Public_Security/start.sh" ] || {
@@ -66,6 +91,12 @@ for project in $PROJECTS; do
 done
 
 if [ "$RECREATE" -eq 1 ] && [ -e "$VENV" ]; then
+  rm -rf "$VENV"
+fi
+
+if [ -x "$VENV/bin/python" ] \
+    && ! "$VENV/bin/python" -m pip --version >/dev/null 2>&1; then
+  echo "==> 清理未完成的虚拟环境: $VENV"
   rm -rf "$VENV"
 fi
 
