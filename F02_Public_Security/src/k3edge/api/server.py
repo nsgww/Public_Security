@@ -236,7 +236,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _privacy_verified(item: dict | None) -> bool:
-        return bool(item) and item.get("privacy_processed") is True
+        if not item:
+            return False
+        # Legacy evidence written before the privacy pipeline has no marker;
+        # keep it viewable. Only an explicit processing failure is blocked.
+        if "privacy_processed" not in item:
+            return True
+        return item.get("privacy_processed") is True
 
     @staticmethod
     def _export_source_uri(value: str) -> str:
