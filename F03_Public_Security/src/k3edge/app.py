@@ -245,6 +245,15 @@ class EdgeApp:
             ref = str(record.get("credential_ref") or camera.credential_ref)
             record_uri = resolve_uri(
                 str(record["uri"]), ref, self.credentials)
+            inference = dict(camera.inference_stream or {})
+            inference_uri = resolve_uri(
+                str(inference.get("uri") or camera.uri),
+                ref, self.credentials)
+            if record_uri == inference_uri:
+                self.audit.log(
+                    "video", "main_stream_recorder_skipped",
+                    camera=camera.camera_id, reason="same_as_inference")
+                continue
             status = self.clip_recorder.add_camera(
                 camera.camera_id, record_uri,
                 os.path.join(data_dir, "recordings"),
@@ -1333,10 +1342,23 @@ class EdgeApp:
                 str(record["uri"]),
                 str(record.get("credential_ref") or camera.credential_ref),
                 self.credentials)
-            self.clip_recorder.add_camera(
-                camera_id, record_uri, os.path.join(self.data_dir, "recordings"),
-                self.stream_clocks[camera_id],
-                segment_s=float(self.site.evidence.get("segment_s", 2.0)))
+            inference = dict(camera.inference_stream or {})
+            inference_uri = resolve_uri(
+                str(inference.get("uri") or camera.uri),
+                str(inference.get("credential_ref") or camera.credential_ref),
+                self.credentials)
+            if record_uri == inference_uri:
+                self.clip_recorder.remove_camera(camera_id)
+                self.audit.log(
+                    "video", "main_stream_recorder_skipped",
+                    camera=camera_id, reason="same_as_inference")
+            else:
+                self.clip_recorder.add_camera(
+                    camera_id, record_uri,
+                    os.path.join(self.data_dir, "recordings"),
+                    self.stream_clocks[camera_id],
+                    segment_s=float(
+                        self.site.evidence.get("segment_s", 2.0)))
         else:
             self.clip_recorder.remove_camera(camera_id)
         return self.sources_for_camera(camera_id)
