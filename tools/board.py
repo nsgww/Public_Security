@@ -5,8 +5,6 @@
     python tools/board.py exec-file remote_cmds.sh
     python tools/board.py push  <本地路径> <远程路径>     # 文件或目录(递归)
     python tools/board.py pull  <远程路径> <本地路径>
-    python tools/board.py smoke                            # 在板上跑全部冒烟测试
-
 连接参数可用环境变量覆盖: K3_HOST / K3_USER / K3_PASS / K3_ROOT
 """
 from __future__ import annotations
@@ -25,7 +23,7 @@ PASS = os.environ.get("K3_PASS")
 ROOT = os.environ.get("K3_ROOT", "/opt/Public_Security")
 
 # deploy 动作默认同步的目录/文件(相对本地仓库根)
-DEPLOY_PATHS = ["src", "config", "scripts", "tests", "docs", "tools",
+DEPLOY_PATHS = ["src", "config", "scripts", "docs", "tools",
                 "F01_Public_Security", "F02_Public_Security",
                 "F03_Public_Security", "F04_Public_Security", "deploy",
                 "README.md"]
@@ -130,10 +128,6 @@ def main() -> int:
             sftp.close()
         print(f"pulled {remote} -> {local}")
         return 0
-
-    if action == "smoke":
-        with connect() as c:
-            return run(c, f"cd {ROOT} && python3 scripts/run_smoke.py", timeout=600)
 
     print(__doc__)
     return 2

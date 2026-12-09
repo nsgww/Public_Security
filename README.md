@@ -23,7 +23,6 @@
 
 ```bash
 cd /opt/Public_Security
-python3 scripts/run_smoke.py     # 全部冒烟测试（无第三方依赖，numpy/pyyaml 即可）
 python3 scripts/run_demo.py      # 启动演示: F01-F04 四场景闭环 + 本地值守台, HTTP :8080
 python3 scripts/run_model_check.py   # 真实模型自检: YOLO + RTMPose + Qwen3VL
 python3 scripts/run_demo.py --detector onnx   # 板端真实模型启动
@@ -59,8 +58,7 @@ python3 scripts/custom_detect_probe.py --video /opt/Public_Security/data/fence-d
 ## 本地开发（Windows 编码机）
 
 ```bash
-python tools/board.py deploy     # 同步 src/config/scripts/tests/docs 到开发板
-python tools/board.py smoke      # 在板上跑冒烟
+python tools/board.py deploy     # 同步 src/config/scripts/docs 到开发板
 python tools/board.py exec "cd /opt/Public_Security && python3 scripts/run_demo.py"
 ```
 
@@ -91,8 +89,7 @@ journalctl -u public-security@F01 -f
 src/k3edge/        边缘软件包（domain/config/ingestion/perception/rules/events/
                    signal_link/notify/api/platform + app 编排）
 config/            点位与规则配置（YAML，含四场景模板）
-scripts/           run_demo.py / run_smoke.py / board_setup.sh
-tests/smoke/       每模块一个冒烟测试 + 端到端闭环测试
+scripts/           运行、模型检查和现场诊断脚本
 docs/              开发文档
 data/              运行期生成：事件库 SQLite、证据、审计、外发队列
 tools/             本地运维工具（board.py，不上板）
