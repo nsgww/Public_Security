@@ -321,6 +321,32 @@ class EdgeApp:
 
     def health_snapshot(self) -> dict:
         for pipe in self._pipes:
+            source = pipe["source"]
+            status = source.status()
+            age = status.get("frame_age_ms")
+            if age is None:
+                continue
+            if float(age) <= 15000.0:
+                continue
+            camera_id = pipe["camera"].camera_id
+            now = time.monotonic()
+            last = self._process_error_audit.get(f"source:{camera_id}", 0.0)
+            if now - last < 30.0:
+                continue
+            self._process_error_audit[f"source:{camera_id}"] = now
+            self.audit.log(
+                "video", "source_auto_reconnect", camera=camera_id,
+                frame_age_ms=age)
+            try:
+                with self._source_lock:
+                    source.close()
+                    source.open()
+                self._reset_camera_runtime(camera_id)
+            except Exception as exc:
+                self.audit.log(
+                    "video", "source_auto_reconnect_failed",
+                    camera=camera_id, error=f"{type(exc).__name__}: {exc}")
+        for pipe in self._pipes:
             self.health.update_source(pipe["source"].status())
         snapshot = self.health.snapshot(
             signal_info=self.gate.readback(),
