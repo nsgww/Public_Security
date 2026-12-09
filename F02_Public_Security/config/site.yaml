@@ -22,7 +22,9 @@ scenarios:
       - {zone_id: 西侧区域, kind: polygon, points: [[0.55, 0.2], [1.0, 0.2], [1.0, 0.8], [0.55, 0.8]], attrs: {label: B侧, category: side_b}}
       - {zone_id: 合法开口, kind: polygon, points: [[0.4, 0.0], [0.6, 0.0], [0.6, 0.15], [0.4, 0.15]], attrs: {label: 开口, category: opening, opening: true}}
       - {zone_id: 遮挡区, kind: polygon, points: [[0.42, 0.6], [0.58, 0.6], [0.58, 0.8], [0.42, 0.8]], attrs: {label: 遮挡区, category: occlusion}}
-    params: {dedupe_window_s: 5, occlusion_grace_s: 0.8, band_timeout_s: 15}
+    params: {dedupe_window_s: 5, occlusion_grace_s: 0.8, band_timeout_s: 15,
+             pose_required: true, pose_keypoint_conf: 0.5,
+             pose_required_lower_body_points: 4}
 
 models:
   detector:
@@ -35,6 +37,13 @@ models:
   pose:
     path: /var/lib/models/rtmpose-t/end2end.onnx
     threads: 8
+    crop_margin: 1.25
+    conf: 0.5
+    min_box_px: 64
+    sample_interval_s: 0.4
+    max_samples_per_track: 3
+    cache_ttl_s: 1.5
+    required_lower_body_points: 4
   vlm:
     gguf: /var/lib/models/vlm/Qwen3VL/Qwen3VL-4B-Instruct-Q4_K_M.gguf
     mmproj: /var/lib/models/vlm/Qwen3VL/mmproj-Qwen3VL-4B-Instruct-F16.gguf

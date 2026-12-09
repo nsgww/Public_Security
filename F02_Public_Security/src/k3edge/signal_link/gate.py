@@ -1,4 +1,4 @@
-"""信控安全闸：K3 侧唯一允许触碰信号机的通道。
+﻿"""信控安全闸：K3 侧唯一允许触碰信号机的通道。
 
 红线实现（对应需求 6.4）：
 - 模式三态：off（真实输出关闭）/ shadow（影子运行，只记录不发送）/ sim（对接模拟器）；
@@ -76,6 +76,21 @@ class SignalGate:
     def _log(self, action: str, **fields) -> None:
         if self._audit is not None:
             self._audit.log("signal_gate", action, **fields)
+
+    def set_mode(self, mode: str) -> None:
+        if mode not in MODES:
+            raise ValueError(f"非法信控模式: {mode!r}（可选 {MODES}）")
+        with self._lock:
+            previous = self.mode
+            self.mode = mode
+            if mode == "sim":
+                self.sims = {
+                    jid: JunctionSim(jid, jcfg)
+                    for jid, jcfg in self.junctions.items()
+                }
+            else:
+                self.sims = {}
+            self._log("mode_change", previous_mode=previous, mode=mode)
 
     def _receipt(self, req: SignalRequest, status: str, reason: str = "") -> dict:
         return {"request_id": req.request_id, "status": status, "reason": reason}

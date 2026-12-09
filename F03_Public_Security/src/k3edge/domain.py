@@ -68,6 +68,10 @@ class Frame:
     source_id: str
     width: int
     height: int
+    media_ts: float | None = None
+    arrival_wall_ts: float | None = None
+    arrival_mono: float | None = None
+    stream_role: str = "sub"
 
 
 class EventStage(str, Enum):

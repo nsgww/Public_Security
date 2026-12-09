@@ -10,6 +10,8 @@ from pathlib import Path
 import re
 from urllib.parse import urlparse
 
+from .credentials import migrate_legacy_source, redact_uri
+
 _LOCK = threading.Lock()
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".wmv", ".m4v",
                     ".ts", ".mpg", ".mpeg"}
@@ -23,10 +25,10 @@ def source_override_path(config_path: str) -> Path:
 def normalize_rtsp_source(raw: dict) -> dict:
     if not isinstance(raw, dict):
         raise ValueError("source 必须是对象")
-    uri = (str(raw.get("uri", ""))
+    uri = redact_uri((str(raw.get("uri", ""))
            .replace("\\", "")
            .replace('"', "")
-           .strip())
+           .strip()))
     schemes = list(re.finditer(r"rtsp[s]?://", uri, flags=re.IGNORECASE))
     if len(schemes) > 1:
         uri = uri[:schemes[1].start()].rstrip("/")
@@ -46,6 +48,17 @@ def normalize_rtsp_source(raw: dict) -> dict:
         "source": "rtsp", "uri": uri,
         "width": width, "height": height, "fps": fps,
     }
+
+
+def _normalize_stream(raw: dict, fallback: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("stream 必须是对象")
+    merged = dict(fallback)
+    merged.update(raw)
+    clean = normalize_rtsp_source(merged)
+    if merged.get("credential_ref"):
+        clean["credential_ref"] = str(merged["credential_ref"])
+    return clean
 
 
 def video_upload_dir() -> Path:
@@ -116,11 +129,46 @@ def normalize_disconnected_source(raw: dict) -> dict:
 
 
 def normalize_source(raw: dict) -> dict:
+    if not isinstance(raw, dict):
+        raise ValueError("source 必须是对象")
     source_type = str(raw.get("source", "rtsp")).strip().lower()
     if source_type in ("none", "disconnected"):
         return normalize_disconnected_source(raw)
     if source_type == "rtsp":
-        return normalize_rtsp_source(raw)
+        if "inference_stream" not in raw and "record_stream" not in raw:
+            clean = normalize_rtsp_source(raw)
+        else:
+            fallback = {
+                "uri": raw.get("uri", ""), "width": raw.get("width", 704),
+                "height": raw.get("height", 576), "fps": raw.get("fps", 10),
+            }
+            inference = _normalize_stream(
+                raw.get("inference_stream") or fallback, fallback)
+            record = _normalize_stream(
+                raw.get("record_stream") or inference, inference)
+            clean = {
+                "source": "rtsp", "uri": inference["uri"],
+                "width": inference["width"], "height": inference["height"],
+                "fps": inference["fps"],
+                "inference_stream": {
+                    key: inference[key] for key in
+                    ("uri", "width", "height", "fps", "credential_ref")
+                    if key in inference
+                },
+                "record_stream": {
+                    key: record[key] for key in
+                    ("uri", "width", "height", "fps", "credential_ref")
+                    if key in record
+                },
+            }
+        for key in ("device_id", "credential_ref"):
+            if raw.get(key):
+                clean[key] = str(raw[key])
+        if "asset" in raw:
+            if not isinstance(raw["asset"], dict):
+                raise ValueError("asset 必须是对象")
+            clean["asset"] = dict(raw["asset"])
+        return clean
     if source_type == "file":
         return normalize_file_source(raw)
     raise ValueError(f"非法视频源类型: {source_type}")
@@ -136,7 +184,36 @@ def load_source_overrides(config_path: str) -> dict:
         raise ValueError(f"视频源覆盖文件非法: {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"视频源覆盖文件顶层必须是对象: {path}")
+    sources = data.get("sources", {})
+    if not isinstance(sources, dict):
+        raise ValueError("视频源覆盖 sources 必须是对象")
+    migrated = False
+    for camera_id, raw_source in sources.items():
+        if isinstance(raw_source, dict):
+            migrated = (
+                migrate_legacy_source(config_path, str(camera_id), raw_source)
+                or migrated)
+    if migrated:
+        _write_source_overrides(path, data)
     return data
+
+
+def _write_source_overrides(path: Path, data: dict) -> None:
+    payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    handle, tmp_name = tempfile.mkstemp(
+        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def apply_source_overrides(raw: dict, overrides: dict) -> None:
@@ -177,19 +254,5 @@ def save_source_override(config_path: str, site_id: str, camera_id: str,
             timezone.utc).astimezone().isoformat(timespec="seconds")
         sources = data.setdefault("sources", {})
         sources[camera_id] = clean
-        payload = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-        handle, tmp_name = tempfile.mkstemp(
-            prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
-        try:
-            with os.fdopen(handle, "w", encoding="utf-8") as stream:
-                stream.write(payload)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(tmp_name, path)
-        except Exception:
-            try:
-                os.unlink(tmp_name)
-            except OSError:
-                pass
-            raise
+        _write_source_overrides(path, data)
     return path

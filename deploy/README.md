@@ -3,7 +3,36 @@
 为 F01 / F02 / F03 提供 systemd 模板单元，开机自动拉起并在异常退出后重试。
 服务进程以 `bianbu` 用户运行。
 
-## 安装
+## 一键安装（推荐）
+
+代码同步到板端后执行：
+
+```bash
+cd /opt/Public_Security
+sudo bash deploy/one_click_deploy.sh
+```
+
+脚本会创建共享虚拟环境 `/opt/Public_Security/.venv`，并启用
+`--system-site-packages` 继承板端厂商提供的 `onnxruntime` 和
+`spacemit_ort`。随后安装 `deploy/requirements-runtime.txt`、校验
+`ffmpeg/ffprobe`、ONNX Runtime 和执行提供器，最后注册并启动服务。
+
+重建虚拟环境：
+
+```bash
+sudo bash deploy/one_click_deploy.sh --recreate
+```
+
+离线部署时可将 Python wheel 放入 `/opt/Public_Security/wheelhouse/`，
+脚本会自动改用 `--no-index --find-links`，不访问公网。
+
+只创建环境并注册自启、不立即启动：
+
+```bash
+sudo bash deploy/one_click_deploy.sh --no-start
+```
+
+## 仅安装 systemd 服务
 
 先把代码同步到板端（`python tools/board.py deploy`），再执行：
 

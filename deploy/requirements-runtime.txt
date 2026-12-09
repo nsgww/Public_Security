@@ -1,0 +1,5 @@
+# Pure-Python/runtime dependencies installed into the shared virtualenv.
+# The K3 vendor ONNX Runtime and SpaceMIT EP remain inherited from the
+# board's system Python through --system-site-packages.
+numpy
+PyYAML

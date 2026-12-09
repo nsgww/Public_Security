@@ -1,4 +1,4 @@
-<!DOCTYPE html>
+﻿<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -574,6 +574,20 @@
   .config-version.current {
     border-color: #4a9a8e; background: #e7f4f2;
   }
+  #rule-tools-panel { margin-bottom: 12px; }
+  .rule-tools-layout { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; padding:14px; }
+  .rule-tool-card { border:1px solid #dbe4e8; border-radius:6px; padding:12px; background:#f8fafb; min-width:0; }
+  .rule-tool-card h3 { margin:0 0 8px; font-size:13px; }
+  .rule-tool-row { display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:8px; }
+  .rule-tool-row input,.rule-tool-row select { border:1px solid #c5d3d9; border-radius:5px; background:#fff; color:var(--text); padding:6px 8px; font:inherit; font-size:12px; }
+  .rule-tool-row select { min-width:190px; }
+  .rule-tool-row input[type="text"] { min-width:240px; flex:1; }
+  .rule-tool-card button { border:1px solid #c5d3d9; border-radius:5px; background:#f7fafb; color:var(--text); padding:6px 10px; cursor:pointer; }
+  .rule-tool-card button.primary { background:#e5f3f1; border-color:#4a9a8e; color:#14544f; }
+  .rule-tool-status { min-height:20px; color:var(--muted); font-size:12px; }
+  .rule-tool-status.ok { color:var(--ok); } .rule-tool-status.bad { color:var(--bad); }
+  #replay-result { max-height:180px; overflow:auto; white-space:pre-wrap; border-radius:6px; background:#eef3f5; padding:8px; font:11px/1.5 Consolas,monospace; }
+  @media (max-width:760px) { .rule-tools-layout { grid-template-columns:1fr; } }
 
   .model-image-layout { gap: 18px; padding: 14px; }
   .model-image-side { border-right-color: #dbe4e8; }
@@ -702,7 +716,7 @@
     border: 1px solid var(--line); border-radius: 5px;
     background: var(--panel-raised); color: var(--text); padding: 5px 10px;
   }
-  #event-preview-image {
+  #event-preview-image, #event-preview-video {
     display: block; max-width: 100%; max-height: calc(100vh - 110px);
     margin: 0 auto; object-fit: contain; background: #e8edf0;
   }
@@ -744,7 +758,7 @@
 
 <section class="panel live-panel" id="live-panel">
   <h2>
-    <span class="h2-title">实时视频<button id="source-toggle" class="h2-btn" type="button">视频接入</button><button id="detection-toggle" class="h2-btn active" type="button">检测框</button><button id="zone-toggle" class="h2-btn" type="button">区域标定</button><button id="threshold-toggle" class="h2-btn" type="button">告警阈值</button><button id="model-image-toggle" class="h2-btn" type="button">模型与图片</button><button id="config-toggle" class="h2-btn" type="button" hidden>系统配置</button></span>
+    <span class="h2-title">实时视频<button id="source-toggle" class="h2-btn" type="button">视频接入</button><button id="detection-toggle" class="h2-btn active" type="button">检测框</button><button id="zone-toggle" class="h2-btn" type="button">区域标定</button><button id="threshold-toggle" class="h2-btn" type="button">告警阈值</button><button id="model-image-toggle" class="h2-btn" type="button">模型与图片</button><button id="config-toggle" class="h2-btn" type="button">系统配置</button><button id="rule-tools-toggle" class="h2-btn" type="button">规则验证</button></span>
     <span id="preview-meta">等待画面</span>
   </h2>
   <div class="scene-switch" id="scene-switch"></div>
@@ -754,13 +768,37 @@
       <option value="rtsp">RTSP</option>
       <option value="file">离线视频</option>
     </select></label>
-    <label>RTSP<input id="source-uri" aria-label="RTSP 地址" autocomplete="off"></label>
+    <button id="onvif-discover" type="button">发现 ONVIF</button>
+    <label>设备端点<input id="onvif-endpoint" aria-label="ONVIF 设备端点" autocomplete="off"></label>
+    <label>用户名<input id="source-username" autocomplete="username"></label>
+    <label>密码<input id="source-password" type="password" autocomplete="new-password"></label>
+    <button id="onvif-probe" type="button">读取 Profiles</button>
+    <label>子码流推理<select id="onvif-inference-profile"><option value="">请选择 Profile</option></select></label>
+    <button id="onvif-use-inference" type="button">写入子码流</button>
+    <label>主码流录像<select id="onvif-record-profile"><option value="">请选择 Profile</option></select></label>
+    <button id="onvif-use-record" type="button">写入主码流</button>
+    <label>子码流 URI / 推理<input id="source-uri" aria-label="子码流推理 URI" autocomplete="off"></label>
+    <label>主码流 URI / 录像<input id="source-record-uri" aria-label="主码流录像 URI" autocomplete="off"></label>
     <label>离线视频<input id="source-file" type="file" accept="video/*" aria-label="离线视频文件"></label>
     <label>板端路径<input id="source-path" aria-label="板端离线视频路径" autocomplete="off" readonly></label>
     <button id="source-upload-test" class="h2-btn" type="button">上传并测试</button>
-    <label>宽<input id="source-width" type="number" min="1" max="4096" value="704"></label>
-    <label>高<input id="source-height" type="number" min="1" max="4096" value="576"></label>
-    <label>FPS<input id="source-fps" type="number" min="1" max="30" value="10"></label>
+    <label>子流宽<input id="source-width" type="number" min="1" max="4096" value="704"></label>
+    <label>子流高<input id="source-height" type="number" min="1" max="4096" value="576"></label>
+    <label>子流 FPS<input id="source-fps" type="number" min="1" max="120" value="10"></label>
+    <label>主流宽<input id="source-record-width" type="number" min="1" max="8192" value="1920"></label>
+    <label>主流高<input id="source-record-height" type="number" min="1" max="8192" value="1080"></label>
+    <label>主流 FPS<input id="source-record-fps" type="number" min="1" max="120" value="25"></label>
+    <label>安装高度（米）<input id="asset-installation-height" type="number" min="0" max="1000" step="0.1"></label>
+    <label>朝向<input id="asset-orientation" autocomplete="off"></label>
+    <label>视角<input id="asset-field-of-view" autocomplete="off"></label>
+    <label>遮挡说明<input id="asset-occlusion" autocomplete="off"></label>
+    <label>视频权限<input id="asset-permissions" autocomplete="off"></label>
+    <label>夜间可用<select id="asset-night-available"><option value="">未知</option><option value="true">是</option><option value="false">否</option></select></label>
+    <label>厂商<input id="asset-vendor" autocomplete="off"></label>
+    <label>型号<input id="asset-model" autocomplete="off"></label>
+    <label>序列号<input id="asset-serial-number" autocomplete="off"></label>
+    <label>维护信息<input id="asset-maintenance" autocomplete="off"></label>
+    <button id="asset-save" type="button">保存点位</button>
     <button id="source-save" class="primary" type="button">连接</button>
     <button id="source-disconnect" class="danger" type="button">断开连接</button>
     <span id="source-status" class="zone-status"></span>
@@ -846,13 +884,29 @@
 </section>
 
 <section class="panel" id="config-panel" hidden>
-  <h2>配置管理<span>草稿校验后发布，当前版本支持回滚</span></h2>
+  <h2>配置管理<span>config 保存/申请，admin 审批/发布；当前版本支持 admin 回滚</span></h2>
   <div class="zone-toolbar">
     <button id="config-load" type="button">读取当前配置</button>
     <button id="config-save-draft" type="button">校验并保存草稿</button>
+    <select id="config-publish-approval" aria-label="发布审批"><option value="">选择已批准审批</option></select>
     <button id="config-publish" class="primary" type="button">发布</button>
     <button id="config-rollback" class="danger" type="button">回滚选中版本</button>
     <span id="config-status" class="zone-status"></span>
+  </div>
+  <div class="rule-tools-layout">
+    <div class="rule-tool-card"><h3>配置 JSON 导入</h3>
+      <div class="rule-tool-row"><input id="config-import-file" type="file" accept=".json,application/json"><button id="config-import-preview" type="button">差异预览</button><button id="config-import-apply" class="primary" type="button" disabled>应用为草稿</button></div>
+      <textarea id="config-camera-mapping" rows="3" placeholder='camera mapping JSON（可选），例如 {"old":"cam-1"}'></textarea>
+      <pre id="config-import-diff">尚未生成差异预览</pre>
+    </div>
+    <div class="rule-tool-card"><h3>同类点位复制</h3>
+      <div class="rule-tool-row"><input id="config-copy-scenario" placeholder="场景，如 F01"><input id="config-copy-source" placeholder="源摄像机"><input id="config-copy-target" placeholder="目标摄像机"></div>
+      <div class="rule-tool-row"><label><input id="config-copy-calendar" type="checkbox">包含日历</label><button id="config-copy-run" type="button">复制到草稿</button></div>
+    </div>
+    <div class="rule-tool-card"><h3>配置审批</h3>
+      <div class="rule-tool-row"><button id="config-approval-submit" type="button">提交审批</button><button id="config-approval-refresh" type="button">刷新列表</button></div>
+      <div class="rule-tool-row"><select id="config-approval-list" aria-label="审批列表"><option value="">暂无审批</option></select><input id="config-approval-reason" placeholder="拒绝原因"><button id="config-approval-approve" class="primary" type="button">admin 批准</button><button id="config-approval-reject" class="danger" type="button">admin 拒绝</button></div>
+    </div>
   </div>
   <div class="config-layout">
     <label class="config-editor-label" for="config-editor">配置内容</label>
@@ -864,7 +918,28 @@
   </div>
 </section>
 
-<section class="grid2">
+<section class="panel" id="rule-tools-panel" hidden>
+  <h2>规则验证与模板<span>模板仅写入草稿；录像回放与在线告警、信控完全隔离</span></h2>
+  <div class="rule-tools-layout">
+    <div class="rule-tool-card"><h3>场景模板</h3>
+      <div class="rule-tool-row"><select id="template-select"></select><button id="template-refresh" type="button">刷新</button><button id="template-apply" class="primary" type="button">套用到草稿</button></div>
+      <div id="template-description" class="rule-tool-status">正在读取模板…</div><div id="template-status" class="rule-tool-status"></div>
+    </div>
+    <div class="rule-tool-card"><h3>隔离录像回放</h3>
+      <div class="rule-tool-row"><input id="replay-file" type="file" accept="video/*"><button id="replay-upload" type="button">上传录像</button></div>
+      <div class="rule-tool-row"><input id="replay-path" type="text" readonly placeholder="上传后的板端路径"><select id="replay-config-ref"><option value="draft">当前草稿</option><option value="current">当前运行版本</option></select><button id="replay-start" class="primary" type="button">开始验证</button></div>
+      <div id="replay-status" class="rule-tool-status"></div><pre id="replay-result">暂无回放结果</pre>
+    </div>
+  </div>
+</section>
+
+<section class="panel" id="notification-panel" hidden>
+  <h2>閫氱煡璁板綍<span>褰撳墠浜嬩欢鐨勯€氱煡鍐欏叆涓庢姇閫掔姸鎬?/span></h2>
+  <div class="body-pad" id="notification-list">鏆傛棤閫氱煡璁板綍</div>
+</section><section class="panel" id="notification-panel" hidden>
+  <h2>閫氱煡璁板綍<span>褰撳墠浜嬩欢鐨勯€氱煡鍐欏叆涓庢姇閫掔姸鎬?/span></h2>
+  <div class="body-pad" id="notification-list">鏆傛棤閫氱煡璁板綍</div>
+</section><section class="grid2">
   <div class="panel">
     <h2>算法与视频状态<span>逐路检测源状态</span></h2>
     <div class="body-pad" id="cams"></div>
@@ -931,12 +1006,13 @@
   </div>
 </section>
 
-<dialog id="event-preview-dialog" aria-label="事件脱敏快照">
+<dialog id="event-preview-dialog" aria-label="事件证据">
   <div class="event-preview-head">
-    <span id="event-preview-status">事件脱敏快照</span>
+    <span id="event-preview-status">事件证据</span>
     <button id="event-preview-close" type="button">关闭</button>
   </div>
-  <img id="event-preview-image" alt="事件脱敏快照">
+  <img id="event-preview-image" alt="事件快照" hidden>
+  <video id="event-preview-video" controls playsinline hidden></video>
 </dialog>
 
 <footer>
@@ -1010,6 +1086,9 @@
   var modelImagePanel = $("model-image-panel");
   var configToggle = $("config-toggle");
   var configPanel = $("config-panel");
+  var ruleToolsToggle=$("rule-tools-toggle"),ruleToolsPanel=$("rule-tools-panel");
+  var templateSelect=$("template-select"),templateDescription=$("template-description"),templateStatus=$("template-status");
+  var replayFile=$("replay-file"),replayPath=$("replay-path"),replayConfigRef=$("replay-config-ref"),replayStatus=$("replay-status"),replayResult=$("replay-result"),replayPollTimer=0;
   var eventScopeToggle = $("event-scope-toggle");
   var eventAckFilter = $("event-ack-filter");
   var eventPointFilter = $("event-point-filter");
@@ -1032,6 +1111,7 @@
   var eventScopeActive = true;
   var eventPreviewDialog = $("event-preview-dialog");
   var eventPreviewImage = $("event-preview-image");
+  var eventPreviewVideo = $("event-preview-video");
   var eventPreviewStatus = $("event-preview-status");
   var eventPreviewObjectUrl = "";
   var eventPreviewRequestId = 0;
@@ -1052,12 +1132,36 @@
   var sourceScene = $("source-scene");
   var sourceType = $("source-type");
   var sourceUri = $("source-uri");
+  var sourceRecordUri = $("source-record-uri");
+  var sourceUsername = $("source-username");
+  var sourcePassword = $("source-password");
+  var onvifEndpoint = $("onvif-endpoint");
+  var onvifDiscover = $("onvif-discover");
+  var onvifProbe = $("onvif-probe");
+  var onvifInferenceProfile = $("onvif-inference-profile");
+  var onvifRecordProfile = $("onvif-record-profile");
+  var onvifUseInference = $("onvif-use-inference");
+  var onvifUseRecord = $("onvif-use-record");
   var sourceFile = $("source-file");
   var sourcePath = $("source-path");
   var sourceUploadTest = $("source-upload-test");
   var sourceWidth = $("source-width");
   var sourceHeight = $("source-height");
   var sourceFps = $("source-fps");
+  var sourceRecordWidth = $("source-record-width");
+  var sourceRecordHeight = $("source-record-height");
+  var sourceRecordFps = $("source-record-fps");
+  var assetInstallationHeight = $("asset-installation-height");
+  var assetOrientation = $("asset-orientation");
+  var assetFieldOfView = $("asset-field-of-view");
+  var assetOcclusion = $("asset-occlusion");
+  var assetPermissions = $("asset-permissions");
+  var assetNightAvailable = $("asset-night-available");
+  var assetVendor = $("asset-vendor");
+  var assetModel = $("asset-model");
+  var assetSerialNumber = $("asset-serial-number");
+  var assetMaintenance = $("asset-maintenance");
+  var assetSave = $("asset-save");
   var sourceSave = $("source-save");
   var sourceDisconnect = $("source-disconnect");
   var sourceStatus = $("source-status");
@@ -1264,9 +1368,104 @@
   function requestHeaders() {
     return { "X-Token": token, "Content-Type": "application/json" };
   }
+  function ruleStatus(el,text,kind){el.textContent=text||"";el.className="rule-tool-status"+(kind?" "+kind:"");}
+  function ruleTarget(){var cameraId=selectedCamera||previewCamera;return {cameraId:cameraId,scenario:sceneInfo(cameraId).scenario};}
+  function templateInfo(){var option=templateSelect.options[templateSelect.selectedIndex];templateDescription.textContent=option?(option.getAttribute("data-description")||"无模板说明"):"当前场景没有可用模板";}
+  function loadTemplates(){
+    var target=ruleTarget();ruleStatus(templateStatus,"正在读取模板…");
+    fetch("/api/templates",{headers:{"X-Token":token}}).then(function(r){return readApiJson(r,"模板读取失败").then(function(b){if(!r.ok||!b.ok)throw new Error((b.error&&b.error.msg)||"模板读取失败");return b.data;});})
+    .then(function(data){templateSelect.innerHTML="";(data.items||[]).filter(function(item){return !target.scenario||String(item.scenario||"").toUpperCase()===target.scenario;}).forEach(function(item){var option=document.createElement("option");option.value=item.id;option.textContent=item.name;option.setAttribute("data-description",item.description||"");templateSelect.appendChild(option);});templateInfo();ruleStatus(templateStatus,templateSelect.options.length?"模板已就绪":"当前场景没有可用模板",templateSelect.options.length?"ok":"bad");})
+    .catch(function(e){ruleStatus(templateStatus,e.message||"模板读取失败","bad");});
+  }
+  function applyTemplate(){
+    var target=ruleTarget();if(!target.cameraId||!templateSelect.value){ruleStatus(templateStatus,"请选择点位和模板","bad");return;}
+    ruleStatus(templateStatus,"正在写入配置草稿…");
+    fetch("/api/templates/"+encodeURIComponent(templateSelect.value)+"/apply",{method:"POST",headers:requestHeaders(),body:JSON.stringify({camera_id:target.cameraId})})
+    .then(function(r){return readApiJson(r,"模板套用失败").then(function(b){if(!r.ok||!b.ok)throw new Error((b.error&&b.error.msg)||"模板套用失败");});})
+    .then(function(){ruleStatus(templateStatus,"已写入草稿，尚未发布；请先重新标定区域并检查门限","ok");if(configUiEnabled){configPanel.hidden=false;configToggle.classList.add("active");loadConfigDraft();}})
+    .catch(function(e){ruleStatus(templateStatus,e.message||"模板套用失败","bad");});
+  }
+  function uploadReplay(){
+    if(!replayFile.files.length){ruleStatus(replayStatus,"请先选择录像文件","bad");return;}var file=replayFile.files[0],request=new XMLHttpRequest();ruleStatus(replayStatus,"上传中 0%");request.open("POST","/api/sources/upload");request.setRequestHeader("X-Token",token);request.setRequestHeader("X-Filename",encodeURIComponent(file.name));
+    request.upload.addEventListener("progress",function(e){if(e.lengthComputable)ruleStatus(replayStatus,"上传中 "+Math.round(e.loaded*100/e.total)+"%");});
+    request.addEventListener("load",function(){try{var b=JSON.parse(request.responseText);if(!b.ok)throw new Error((b.error&&b.error.msg)||"上传失败");replayPath.value=b.data.path;ruleStatus(replayStatus,"录像已上传，可开始验证","ok");}catch(e){ruleStatus(replayStatus,e.message||"上传失败","bad");}});request.addEventListener("error",function(){ruleStatus(replayStatus,"上传失败","bad");});request.send(file);
+  }
+  function showReplay(job){var r=job.result||{};ruleStatus(replayStatus,job.status==="completed"?"验证完成（隔离运行）":job.status==="failed"?"验证失败："+(job.error||"未知错误"):job.status==="running"?"正在验证…":"等待执行…",job.status==="completed"?"ok":job.status==="failed"?"bad":"");replayResult.textContent=JSON.stringify({status:job.status,processed_frames:r.processed_frames,hit_count:r.hit_count,elapsed_s:r.elapsed_s,model_version:r.model_version,config_version:r.config_version,isolated:r.isolated,timeline:r.timeline||[]},null,2);}
+  function pollReplay(id){clearTimeout(replayPollTimer);fetch("/api/replay/"+encodeURIComponent(id),{headers:{"X-Token":token}}).then(function(r){return readApiJson(r,"状态读取失败").then(function(b){if(!r.ok||!b.ok)throw new Error((b.error&&b.error.msg)||"状态读取失败");return b.data;});}).then(function(job){showReplay(job);if(job.status==="queued"||job.status==="running")replayPollTimer=setTimeout(function(){pollReplay(id);},500);}).catch(function(e){ruleStatus(replayStatus,e.message||"状态读取失败","bad");});}
+  function startReplay(){var target=ruleTarget();if(!target.cameraId||!target.scenario||!replayPath.value){ruleStatus(replayStatus,"请先选择点位并上传录像","bad");return;}ruleStatus(replayStatus,"正在创建隔离回放任务…");fetch("/api/replay/run",{method:"POST",headers:requestHeaders(),body:JSON.stringify({camera_id:target.cameraId,scenario:target.scenario,source:{type:"file",path:replayPath.value},config_ref:replayConfigRef.value,max_frames:0})}).then(function(r){return readApiJson(r,"回放启动失败").then(function(b){if(!r.ok||!b.ok)throw new Error((b.error&&b.error.msg)||"回放启动失败");return b.data;});}).then(function(job){showReplay(job);pollReplay(job.job_id);}).catch(function(e){ruleStatus(replayStatus,e.message||"回放启动失败","bad");});}
 
   function parseConfig() {
     return JSON.parse(configEditor.value);
+  }
+
+  function safeApiError(error, fallback) {
+    var text = String(error && error.message || fallback || "请求失败");
+    var secrets = [sourcePassword.value];
+    secrets.forEach(function (secret) {
+      if (secret) text = text.split(secret).join("***");
+    });
+    return text.replace(/(rtsp:\/\/[^:\s/@]+:)[^@\s/]+@/gi, "$1***@")
+      .replace(/("password"\s*:\s*")[^"]*/gi, '$1***');
+  }
+
+  function sourceAsset() {
+    var asset = {
+      orientation: assetOrientation.value.trim(),
+      field_of_view: assetFieldOfView.value.trim(),
+      occlusion: assetOcclusion.value.trim(),
+      permissions: assetPermissions.value.trim(),
+      vendor: assetVendor.value.trim(),
+      model: assetModel.value.trim(),
+      serial_number: assetSerialNumber.value.trim(),
+      maintenance: assetMaintenance.value.trim()
+    };
+    if (assetInstallationHeight.value !== "") {
+      asset.installation_height = Number(assetInstallationHeight.value);
+    }
+    if (assetNightAvailable.value !== "") {
+      asset.night_available = assetNightAvailable.value === "true";
+    }
+    return asset;
+  }
+
+  function fillSourceAsset(asset) {
+    asset = asset || {};
+    assetInstallationHeight.value = asset.installation_height == null ? "" : asset.installation_height;
+    assetOrientation.value = asset.orientation || "";
+    assetFieldOfView.value = typeof asset.field_of_view === "string" ? asset.field_of_view :
+      (asset.field_of_view ? JSON.stringify(asset.field_of_view) : "");
+    assetOcclusion.value = asset.occlusion || "";
+    assetPermissions.value = Array.isArray(asset.permissions) ? asset.permissions.join(", ") : (asset.permissions || "");
+    assetNightAvailable.value = asset.night_available == null ? "" : String(Boolean(asset.night_available));
+    assetVendor.value = asset.vendor || "";
+    assetModel.value = asset.model || "";
+    assetSerialNumber.value = asset.serial_number || "";
+    assetMaintenance.value = typeof asset.maintenance === "string" ? asset.maintenance :
+      (asset.maintenance ? JSON.stringify(asset.maintenance) : "");
+  }
+
+  function fillOnvifProfiles(profiles) {
+    var options = '<option value="">请选择 Profile</option>' +
+      (profiles || []).map(function (profile) {
+        var uri = profile.uri || "";
+        var label = profile.Name || profile.name || profile.token || "未命名 Profile";
+        return '<option value="' + esc(uri) + '">' + esc(label) + '</option>';
+      }).join("");
+    onvifInferenceProfile.innerHTML = options;
+    onvifRecordProfile.innerHTML = options;
+    if (profiles && profiles.length) {
+      onvifInferenceProfile.selectedIndex = profiles.length > 1 ? profiles.length : 1;
+      onvifRecordProfile.selectedIndex = 1;
+    }
+  }
+
+  function applyOnvifProfile(select, input) {
+    if (!select.value) {
+      setSourceStatus("所选 Profile 没有可用的 GetStreamUri", "bad");
+      return;
+    }
+    input.value = select.value;
+    setSourceStatus("已写入视频流 URI", "ok");
   }
 
   function loadSource() {
@@ -1293,14 +1492,23 @@
         scenarioByCamera[source.camera_id] = source.scenario;
       }
       var info = sceneInfo(source.camera_id);
+      var inference = source.inference_stream || {};
+      var record = source.record_stream || {};
       sourceScene.textContent = info.name + " · " + source.camera_id;
       sourceType.value = source.source === "file" ? "file" : "rtsp";
-      sourceUri.value = source.source === "rtsp" ? source.uri : "";
+      sourceUri.value = source.source === "rtsp" ? (inference.uri || source.uri || "") : "";
+      sourceRecordUri.value = source.source === "rtsp" ? (record.uri || "") : "";
       sourcePath.value = source.source === "file" ? source.uri : "";
-      sourceWidth.value = source.width || 704;
-      sourceHeight.value = source.height || 576;
+      sourceWidth.value = inference.width || source.width || 704;
+      sourceHeight.value = inference.height || source.height || 576;
       sourceFps.value = source.source === "file"
-        ? (source.fps || 4) : (source.fps || 10);
+        ? (source.fps || 4) : (inference.fps || source.fps || 10);
+      sourceRecordWidth.value = record.width || 1920;
+      sourceRecordHeight.value = record.height || 1080;
+      sourceRecordFps.value = record.fps || 25;
+      sourceUsername.value = source.credential && source.credential.username || "";
+      sourcePassword.value = "";
+      fillSourceAsset(source.asset);
       syncSourceEditor();
       setSourceStatus(source.source === "rtsp" ? "已接入"
         : source.source === "file" ? "已接入离线视频" : "已断开",
@@ -1314,12 +1522,25 @@
     var isRtsp = sourceType.value === "rtsp";
     var isFile = sourceType.value === "file";
     sourceUri.disabled = !isRtsp;
+    sourceRecordUri.disabled = !isRtsp;
+    sourceUsername.disabled = !isRtsp;
+    sourcePassword.disabled = !isRtsp;
+    onvifEndpoint.disabled = !isRtsp;
+    onvifDiscover.disabled = !isRtsp;
+    onvifProbe.disabled = !isRtsp;
+    onvifInferenceProfile.disabled = !isRtsp;
+    onvifRecordProfile.disabled = !isRtsp;
+    onvifUseInference.disabled = !isRtsp;
+    onvifUseRecord.disabled = !isRtsp;
     sourceFile.disabled = !isFile;
     sourcePath.disabled = !isFile;
     sourceUploadTest.disabled = !isFile;
     sourceWidth.disabled = false;
     sourceHeight.disabled = false;
     sourceFps.disabled = false;
+    sourceRecordWidth.disabled = !isRtsp;
+    sourceRecordHeight.disabled = !isRtsp;
+    sourceRecordFps.disabled = !isRtsp;
     sourceSave.disabled = false;
     sourceDisconnect.disabled = false;
     if (isRtsp) sourcePath.placeholder = "由上传文件自动填入";
@@ -1437,7 +1658,7 @@
 
   modelImageToggle.addEventListener("click", toggleModelImagePanel);
 
-  var configUiEnabled = new URLSearchParams(location.search).get("config") === "1";
+  var configUiEnabled = new URLSearchParams(location.search).get("config") !== "0";
   if (!configUiEnabled) {
     configToggle.hidden = true;
     configPanel.hidden = true;
@@ -1453,6 +1674,12 @@
   }
 
   configToggle.addEventListener("click", toggleConfigPanel);
+  ruleToolsToggle.addEventListener("click",function(){ruleToolsPanel.hidden=!ruleToolsPanel.hidden;ruleToolsToggle.classList.toggle("active",!ruleToolsPanel.hidden);if(!ruleToolsPanel.hidden){loadTemplates();ruleToolsPanel.scrollIntoView({behavior:"smooth",block:"start"});}});
+  templateSelect.addEventListener("change",templateInfo);
+  $("template-refresh").addEventListener("click",loadTemplates);
+  $("template-apply").addEventListener("click",applyTemplate);
+  $("replay-upload").addEventListener("click",uploadReplay);
+  $("replay-start").addEventListener("click",startReplay);
 
   var thresholdOriginal = {};
   function setThresholdStatus(text, kind) {
@@ -1749,6 +1976,85 @@
   sourceToggle.addEventListener("click", toggleSourceEditor);
   sourceType.addEventListener("change", syncSourceEditor);
   sourceDisconnect.addEventListener("click", disconnectSource);
+  onvifDiscover.addEventListener("click", function () {
+    setSourceStatus("正在发现 ONVIF 设备…");
+    fetch("/api/onvif/discover", { headers: { "X-Token": token } })
+      .then(function (response) {
+        return readApiJson(response, "ONVIF 发现失败").then(function (body) {
+          if (!response.ok || !body.ok) throw new Error((body.error && body.error.msg) || "ONVIF 发现失败");
+          return body.data;
+        });
+      }).then(function (data) {
+        var items = data.items || [];
+        if (!items.length) throw new Error("未发现 ONVIF 设备");
+        var endpoint = (items[0].xaddrs || [])[0] || items[0].endpoint || "";
+        onvifEndpoint.value = endpoint;
+        setSourceStatus("发现 " + items.length + " 台设备，已填入首个端点", "ok");
+      }).catch(function (error) {
+        setSourceStatus(safeApiError(error, "ONVIF 发现失败"), "bad");
+      });
+  });
+  onvifProbe.addEventListener("click", function () {
+    if (!onvifEndpoint.value.trim()) {
+      setSourceStatus("请先填写 ONVIF 设备端点", "bad");
+      return;
+    }
+    setSourceStatus("正在读取 ONVIF Profiles…");
+    fetch("/api/onvif/probe", {
+      method: "POST",
+      headers: requestHeaders(),
+      body: JSON.stringify({
+        endpoint: onvifEndpoint.value.trim(),
+        username: sourceUsername.value.trim(),
+        password: sourcePassword.value
+      })
+    }).then(function (response) {
+      return readApiJson(response, "Profiles 读取失败").then(function (body) {
+        if (!response.ok || !body.ok) throw new Error((body.error && body.error.msg) || "Profiles 读取失败");
+        return body.data;
+      });
+    }).then(function (data) {
+      fillOnvifProfiles(data.profiles || []);
+      var device = data.device || {};
+      assetVendor.value = device.Manufacturer || device.manufacturer || assetVendor.value;
+      assetModel.value = device.Model || device.model || assetModel.value;
+      assetSerialNumber.value = device.SerialNumber || device.serial_number || assetSerialNumber.value;
+      setSourceStatus("已读取 " + (data.profiles || []).length + " 个 Profiles", "ok");
+    }).catch(function (error) {
+      setSourceStatus(safeApiError(error, "Profiles 读取失败"), "bad");
+    });
+  });
+  onvifUseInference.addEventListener("click", function () {
+    applyOnvifProfile(onvifInferenceProfile, sourceUri);
+  });
+  onvifUseRecord.addEventListener("click", function () {
+    applyOnvifProfile(onvifRecordProfile, sourceRecordUri);
+  });
+  onvifInferenceProfile.addEventListener("change", function () {
+    if (this.value) sourceUri.value = this.value;
+  });
+  onvifRecordProfile.addEventListener("change", function () {
+    if (this.value) sourceRecordUri.value = this.value;
+  });
+  assetSave.addEventListener("click", function () {
+    var cameraId = selectedCamera || previewCamera;
+    if (!cameraId) return;
+    setSourceStatus("正在保存点位台账…");
+    fetch("/api/cameras?camera_id=" + encodeURIComponent(cameraId), {
+      method: "PUT",
+      headers: requestHeaders(),
+      body: JSON.stringify({ asset: sourceAsset() })
+    }).then(function (response) {
+      return readApiJson(response, "点位保存失败").then(function (body) {
+        if (!response.ok || !body.ok) throw new Error((body.error && body.error.msg) || "点位保存失败");
+        return body.data;
+      });
+    }).then(function () {
+      setSourceStatus("点位台账已保存", "ok");
+    }).catch(function (error) {
+      setSourceStatus(safeApiError(error, "点位保存失败"), "bad");
+    });
+  });
   sourceFile.addEventListener("change", function () {
     sourcePath.value = "";
     if (!sourceFile.files.length) return;
@@ -1783,6 +2089,31 @@
     var scenario = sceneInfo(cameraId).scenario;
     if (!cameraId || !scenario) return;
     setSourceStatus("连接中");
+    var payload = {
+      source: sourceType.value,
+      uri: sourceType.value === "rtsp"
+        ? sourceUri.value.trim() : sourcePath.value.trim(),
+      width: Number(sourceWidth.value) || 704,
+      height: Number(sourceHeight.value) || 576,
+      fps: Number(sourceFps.value) || 10
+    };
+    if (sourceType.value === "rtsp") {
+      payload.inference_stream = {
+        uri: sourceUri.value.trim(),
+        width: Number(sourceWidth.value) || 704,
+        height: Number(sourceHeight.value) || 576,
+        fps: Number(sourceFps.value) || 10
+      };
+      payload.record_stream = {
+        uri: sourceRecordUri.value.trim(),
+        width: Number(sourceRecordWidth.value) || 1920,
+        height: Number(sourceRecordHeight.value) || 1080,
+        fps: Number(sourceRecordFps.value) || 25
+      };
+      payload.username = sourceUsername.value.trim();
+      payload.password = sourcePassword.value;
+      payload.asset = sourceAsset();
+    }
     fetch("/api/sources?camera_id=" + encodeURIComponent(cameraId) +
       "&scenario=" + encodeURIComponent(scenario), {
       method: "PUT",
@@ -1790,14 +2121,7 @@
         "X-Token": token,
         "Content-Type": "application/json"
       },
-      body: JSON.stringify({
-        source: sourceType.value,
-        uri: sourceType.value === "rtsp"
-          ? sourceUri.value.trim() : sourcePath.value.trim(),
-        width: Number(sourceWidth.value) || 704,
-        height: Number(sourceHeight.value) || 576,
-        fps: Number(sourceFps.value) || 10
-      })
+      body: JSON.stringify(payload)
     }).then(function (response) {
       return readApiJson(response, "RTSP 切换失败").then(function (body) {
         if (!response.ok || !body.ok) {
@@ -1807,11 +2131,12 @@
       });
     }).then(function () {
       setSourceStatus(sourceType.value === "rtsp" ? "已切换" : "已切换离线视频", "ok");
+      sourcePassword.value = "";
       previewStreaming = false;
       startPreview(true);
       refresh();
     }).catch(function (error) {
-      setSourceStatus(error.message || "切换失败", "bad");
+      setSourceStatus(safeApiError(error, "切换失败"), "bad");
     });
   });
 
@@ -2698,6 +3023,29 @@
     startPreview(true);
   }
 
+  function streamMetaText(source) {
+    var quality = source.quality || {};
+    var record = source.record_stream || {};
+    var alignment = source.stream_alignment || {};
+    var size = source.input_width && source.input_height
+      ? source.input_width + "×" + source.input_height : "-";
+    var qualityFlags = [];
+    if (source.frozen || (quality.frozen && quality.frozen.state)) qualityFlags.push("冻结");
+    if (quality.overexposed && quality.overexposed.state) qualityFlags.push("过曝");
+    if (quality.underexposed && quality.underexposed.state) qualityFlags.push("欠曝");
+    if (quality.blurred && quality.blurred.state) qualityFlags.push("模糊");
+    if (quality.covered && quality.covered.state) qualityFlags.push("遮挡");
+    var recordText = record.running ? "运行中" : (record.error ? "异常：" + record.error : "未运行");
+    var alignText = alignment.offset_ms == null ? "-" :
+      Number(alignment.offset_ms).toFixed(0) + " ms / " +
+      (alignment.within_limit ? "限差内" : "超限");
+    return "码率 " + (source.bitrate_kbps == null ? "-" : source.bitrate_kbps + " kbps") +
+      " · 编码 " + (source.codec || "-") + " · 输入 " + size + " / " +
+      fpsText(source.input_fps) + " · 主流录像 " + recordText +
+      " · 双流对齐 " + alignText +
+      (qualityFlags.length ? " · 画质 " + qualityFlags.join("、") : "");
+  }
+
   function renderHealth(h) {
     var srcs = h.sources || [];
     var avail = function (s) { return s.state === "ok" || s.state === "exhausted"; };
@@ -2750,7 +3098,8 @@
         " · 目标 " + (selectedSource.detections_last != null
           ? selectedSource.detections_last : "-") +
         (Number(selectedSource.excluded_last) > 0
-          ? " · 排除 " + selectedSource.excluded_last : "");
+          ? " · 排除 " + selectedSource.excluded_last : "") +
+        " · " + streamMetaText(selectedSource);
       if (videoDot) {
         videoDot.style.background = selectedSource.state === "ok"
           ? "var(--ok)" : "var(--bad)";
@@ -2768,7 +3117,12 @@
         : "";
       if (Number(s.excluded_last) > 0) det += " · 排除 " + s.excluded_last;
       var notices = [];
-      if (s.frozen) notices.push("画面冻结");
+      var quality = s.quality || {};
+      if (s.frozen || (quality.frozen && quality.frozen.state)) notices.push("画面冻结");
+      if (quality.overexposed && quality.overexposed.state) notices.push("画面过曝");
+      if (quality.underexposed && quality.underexposed.state) notices.push("画面欠曝");
+      if (quality.blurred && quality.blurred.state) notices.push("画面模糊");
+      if (quality.covered && quality.covered.state) notices.push("镜头遮挡");
       if (s.overlap_hint) notices.push(s.overlap_hint);
       if ((s.device_anomalies || []).indexOf("source_unavailable") >= 0) {
         notices.push("视频源异常");
@@ -2781,7 +3135,7 @@
         '<span class="cid">' + esc(s.camera_id) + '</span>' +
         '<span class="state">' + esc((SRC[s.state] || s.state || "-") + det) + '</span>' +
         '<span class="fps">预览 ' + fpsText(s.preview_fps) +
-        ' / 分析 ' + fpsText(s.fps) + '</span></div>';
+        ' / 分析 ' + fpsText(s.fps) + ' · ' + esc(streamMetaText(s)) + '</span></div>';
     }).join("") : '<div class="empty">无视频源</div>';
     updateSceneSelection();
 
@@ -2837,20 +3191,42 @@
         }
       }
       var displayTime = (e.detail && e.detail.last_ts) || e.event_time;
-      var snapshotButton = e.scenario === "F01" && e.evidence_ref
-        ? ' <button class="h2-btn" type="button" data-event-preview="' +
-          esc(e.event_id) + '">查看脱敏快照</button>'
+      var evidence = e.detail && Array.isArray(e.detail.evidence)
+        ? e.detail.evidence : [];
+      function readyEvidence(kind) {
+        for (var index = evidence.length - 1; index >= 0; index -= 1) {
+          var item = evidence[index];
+          if (item.kind === kind && (item.status === "ready" || (!item.status && item.path)) &&
+              item.path) return item;
+        }
+        return null;
+      }
+      var snapshotItem = readyEvidence("snapshot");
+      var clipItem = readyEvidence("clip");
+      var snapshotButton = snapshotItem
+        ? ' <button class="h2-btn" type="button" data-event-action="evidence" data-event-id="' +
+          esc(e.event_id) + '" data-stage="' + esc(snapshotItem.stage || "") +
+          '" data-kind="snapshot">查看脱敏快照</button>'
         : "";
       var operatorAck = e.disposition_status === "acknowledged" ||
         (e.ack_by && ["system", "zone_update", "threshold_changed"].indexOf(e.ack_by) < 0);
       var disposition = operatorAck
         ? "已处置" + (e.ack_by ? " · " + e.ack_by : "")
         : (e.stage === "closed" ? "系统结案 · 未人工处置" : "待处置");
-      var action = !operatorAck && e.stage !== "closed"
-        ? '<button class="event-action primary" type="button" data-event-action="ack" data-event-id="' +
-          esc(e.event_id) + '">确认处置</button>'
+      var action = clipItem
+        ? '<button class="event-action" type="button" data-event-action="evidence" data-event-id="' +
+          esc(e.event_id) + '" data-stage="' + esc(clipItem.stage || "") +
+          '" data-kind="clip">查看录像</button>'
         : "";
-      return '<tr><td>' + esc(stamp(displayTime)) + '</td>' +
+      action += '<button class="event-action" type="button" data-event-action="export" data-event-id="' +
+        esc(e.event_id) + '">导出证据</button>';
+      action += !operatorAck && e.stage !== "closed"
+        ? '<button class="event-action primary" type="button" data-event-action="ack" data-event-id="' +
+          esc(e.event_id) + '">确认处置</button>' +
+          '<button class="event-action danger" type="button" data-event-action="reject" data-event-id="' +
+          esc(e.event_id) + '">驳回</button>'
+        : "";
+      return '<tr data-event-id="' + esc(e.event_id) + '"><td>' + esc(stamp(displayTime)) + '</td>' +
         '<td>' + esc(SCENE[e.scenario] || e.scenario) + '</td>' +
         '<td class="cid">' + esc(e.camera_id) + '</td>' +
         '<td class="sev-' + esc(e.severity) + '">' + esc(SEV[e.severity] || e.severity) + '</td>' +
@@ -2871,22 +3247,65 @@
     eventPageNext.disabled = eventPage >= pages;
   }
 
+
+  function showEventNotifications(eventId) {
+    var panel = $("notification-panel");
+    var list = $("notification-list");
+    if (!panel || !list) return;
+    panel.hidden = false;
+    list.textContent = "读取中";
+    fetch("/api/events/" + encodeURIComponent(eventId) + "/notifications", {
+      headers: { "X-Token": token }
+    }).then(function (response) {
+      return readApiJson(response, "通知记录读取失败").then(function (body) {
+        if (!response.ok || !body.ok) {
+          throw new Error((body.error && body.error.msg) || "通知记录读取失败");
+        }
+        return body.data.items || [];
+      });
+    }).then(function (items) {
+      if (!items.length) {
+        list.textContent = "当前事件暂无通知记录";
+        return;
+      }
+      list.innerHTML = items.map(function (item) {
+        return '<div class="sig-row"><span>' + esc(item.file) + '</span><b>' +
+          esc(item.status) + ' · ' + esc(item.stage || "-") +
+          ' · v' + esc(item.status_version || 1) + '</b></div>';
+      }).join("");
+    }).catch(function (error) {
+      list.textContent = error.message || "通知记录读取失败";
+    });
+  }
+
   function setEventStatus(message, kind) {
     eventStatus.textContent = message || "";
     eventStatus.className = kind || "";
   }
 
-  function showEventSnapshot(eventId) {
+  function showEventEvidence(eventId, stage, kind) {
+    var reason = window.prompt("请填写查看事件证据的理由（将写入审计记录）");
+    if (reason == null) return;
+    reason = reason.trim();
+    if (!reason) {
+      setEventStatus("查看证据需要填写理由", "bad");
+      return;
+    }
     var requestId = ++eventPreviewRequestId;
-    eventPreviewStatus.textContent = "正在读取脱敏快照…";
+    eventPreviewStatus.textContent = "正在读取事件证据…";
+    eventPreviewVideo.pause();
+    eventPreviewVideo.removeAttribute("src");
     eventPreviewImage.removeAttribute("src");
+    eventPreviewVideo.hidden = true;
+    eventPreviewImage.hidden = true;
     if (!eventPreviewDialog.open) eventPreviewDialog.showModal();
-    fetch("/api/events/" + encodeURIComponent(eventId) + "/snapshot", {
+    fetch("/api/events/" + encodeURIComponent(eventId) + "/evidence?stage=" +
+      encodeURIComponent(stage) + "&reason=" + encodeURIComponent(reason), {
       headers: { "X-Token": token }
     }).then(function (response) {
       if (!response.ok) {
-        return readApiJson(response, "快照读取失败").then(function (body) {
-          throw new Error((body.error && body.error.msg) || "快照读取失败");
+        return readApiJson(response, "证据读取失败").then(function (body) {
+          throw new Error((body.error && body.error.msg) || "证据读取失败");
         });
       }
       return response.blob();
@@ -2894,22 +3313,72 @@
       if (requestId !== eventPreviewRequestId) return;
       if (eventPreviewObjectUrl) URL.revokeObjectURL(eventPreviewObjectUrl);
       eventPreviewObjectUrl = URL.createObjectURL(blob);
-      eventPreviewImage.src = eventPreviewObjectUrl;
-      eventPreviewStatus.textContent = "事件脱敏快照";
+      if (kind === "clip" || blob.type.indexOf("video/") === 0) {
+        eventPreviewVideo.src = eventPreviewObjectUrl;
+        eventPreviewVideo.hidden = false;
+        eventPreviewVideo.play().catch(function () {});
+        eventPreviewStatus.textContent = "事件录像";
+      } else {
+        eventPreviewImage.src = eventPreviewObjectUrl;
+        eventPreviewImage.hidden = false;
+        eventPreviewStatus.textContent = "事件脱敏快照";
+      }
+      setEventStatus("证据已打开；查看理由已记入审计", "ok");
     }).catch(function (error) {
       if (requestId !== eventPreviewRequestId) return;
-      eventPreviewStatus.textContent = error.message || "快照读取失败";
+      eventPreviewStatus.textContent = error.message || "证据读取失败";
     });
+  }
+
+  function exportEventEvidence(eventId) {
+    var reason = window.prompt("请填写导出事件证据的理由（将写入审计记录）");
+    if (reason == null) return;
+    reason = reason.trim();
+    if (!reason) {
+      setEventStatus("导出证据需要填写理由", "bad");
+      return;
+    }
+    setEventStatus("正在打包事件证据…");
+    fetch("/api/events/" + encodeURIComponent(eventId) + "/export?reason=" +
+      encodeURIComponent(reason), { headers: { "X-Token": token } })
+      .then(function (response) {
+        if (!response.ok) {
+          return readApiJson(response, "证据导出失败").then(function (body) {
+            throw new Error((body.error && body.error.msg) || "证据导出失败");
+          });
+        }
+        return response.blob();
+      }).then(function (blob) {
+        var url = URL.createObjectURL(blob);
+        var link = document.createElement("a");
+        link.href = url;
+        link.download = "event-" + eventId + ".zip";
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
+        setEventStatus("事件证据包已导出；导出理由已记入审计", "ok");
+      }).catch(function (error) {
+        setEventStatus(error.message || "证据导出失败", "bad");
+      });
   }
 
   $("rows").addEventListener("click", function (event) {
     var actionButton = event.target.closest("[data-event-action]");
-    if (actionButton && actionButton.getAttribute("data-event-action") === "ack") {
-      handleEventAck(actionButton);
+    if (actionButton) {
+      var actionName = actionButton.getAttribute("data-event-action");
+      if (["ack", "reject"].indexOf(actionName) >= 0) handleEventAck(actionButton);
+      else if (actionName === "evidence") {
+        showEventEvidence(actionButton.getAttribute("data-event-id"),
+          actionButton.getAttribute("data-stage") || "",
+          actionButton.getAttribute("data-kind") || "snapshot");
+      } else if (actionName === "export") {
+        exportEventEvidence(actionButton.getAttribute("data-event-id"));
+      }
       return;
     }
-    var button = event.target.closest("[data-event-preview]");
-    if (button) showEventSnapshot(button.getAttribute("data-event-preview"));
+    var row = event.target.closest("tr[data-event-id]");
+    if (row) showEventNotifications(row.getAttribute("data-event-id"));
   });
 
   function handleEventAck(button) {
@@ -2922,7 +3391,7 @@
     fetch("/api/events/" + encodeURIComponent(eventId) + "/ack", {
       method: "POST",
       headers: requestHeaders(),
-      body: JSON.stringify({ note: note.trim() })
+      body: JSON.stringify({ note: note.trim(), result: button.getAttribute("data-event-action") || "ack" })
     }).then(function (response) {
       return readApiJson(response, "处置失败").then(function (body) {
         if (!response.ok || !body.ok) {
@@ -2940,7 +3409,12 @@
   });
   eventPreviewDialog.addEventListener("close", function () {
     eventPreviewRequestId += 1;
+    eventPreviewVideo.pause();
+    eventPreviewVideo.removeAttribute("src");
+    eventPreviewVideo.load();
     eventPreviewImage.removeAttribute("src");
+    eventPreviewVideo.hidden = true;
+    eventPreviewImage.hidden = true;
     if (eventPreviewObjectUrl) {
       URL.revokeObjectURL(eventPreviewObjectUrl);
       eventPreviewObjectUrl = "";
@@ -3027,6 +3501,64 @@
       });
   }
 
+  var importPreviewId = "";
+  function configApi(path, body) {
+    return fetch(path, {method: "POST", headers: requestHeaders(), body: JSON.stringify(body || {})})
+      .then(function(response) { return readApiJson(response, "配置操作失败").then(function(result) {
+        if (!response.ok || !result.ok) throw new Error((result.error && result.error.msg) || "配置操作失败");
+        return result.data;
+      }); });
+  }
+  function loadApprovals() {
+    return fetch("/api/config/approvals", {headers: {"X-Token": token}})
+      .then(function(response) { return readApiJson(response, "审批读取失败").then(function(result) {
+        if (!response.ok || !result.ok) throw new Error((result.error && result.error.msg) || "审批读取失败");
+        var list = $("config-approval-list"), publishList = $("config-publish-approval");
+        list.innerHTML = '<option value="">选择审批</option>';
+        publishList.innerHTML = '<option value="">选择已批准审批</option>';
+        (result.data.items || []).forEach(function(item) {
+          var text = item.status + " · " + item.applicant + " · " + item.approval_id.slice(0, 10);
+          list.insertAdjacentHTML("beforeend", '<option value="' + esc(item.approval_id) + '">' + esc(text) + '</option>');
+          if (item.status === "approved") publishList.insertAdjacentHTML("beforeend", '<option value="' + esc(item.approval_id) + '">' + esc(text) + '</option>');
+        });
+      }); }).catch(function(error) { configMessage(error.message, "bad"); });
+  }
+  $("config-import-preview").addEventListener("click", function() {
+    var file = $("config-import-file").files[0];
+    if (!file) { configMessage("请选择配置 JSON 文件", "bad"); return; }
+    file.text().then(function(text) {
+      var mappingText = $("config-camera-mapping").value.trim();
+      return configApi("/api/config/import/preview", {payload: JSON.parse(text), camera_mapping: mappingText ? JSON.parse(mappingText) : null});
+    }).then(function(data) {
+      importPreviewId = data.preview_id; $("config-import-diff").textContent = JSON.stringify(data.diff, null, 2);
+      $("config-import-apply").disabled = false; configMessage("差异预览已生成", "ok");
+    }).catch(function(error) { configMessage(error.message || "导入预览失败", "bad"); });
+  });
+  $("config-import-apply").addEventListener("click", function() {
+    configApi("/api/config/import/apply", {preview_id: importPreviewId}).then(function() {
+      configMessage("导入已应用为草稿", "ok"); loadConfigDraft();
+    }).catch(function(error) { configMessage(error.message, "bad"); });
+  });
+  $("config-copy-run").addEventListener("click", function() {
+    configApi("/api/config/copy", {scenario: $("config-copy-scenario").value, source_camera_id: $("config-copy-source").value, target_camera_id: $("config-copy-target").value, include_calendar: $("config-copy-calendar").checked})
+      .then(function() { configMessage("点位配置已复制到草稿", "ok"); loadConfigDraft(); })
+      .catch(function(error) { configMessage(error.message, "bad"); });
+  });
+  $("config-approval-submit").addEventListener("click", function() {
+    configApi("/api/config/approval/submit", {}).then(function() { configMessage("审批申请已提交", "ok"); loadApprovals(); })
+      .catch(function(error) { configMessage(error.message, "bad"); });
+  });
+  $("config-approval-refresh").addEventListener("click", loadApprovals);
+  ["approve", "reject"].forEach(function(action) {
+    $("config-approval-" + action).addEventListener("click", function() {
+      var id = $("config-approval-list").value;
+      if (!id) { configMessage("请选择审批", "bad"); return; }
+      configApi("/api/config/approval/" + encodeURIComponent(id) + "/" + action, {reason: $("config-approval-reason").value})
+        .then(function() { configMessage(action === "approve" ? "审批已批准" : "审批已拒绝", "ok"); loadApprovals(); })
+        .catch(function(error) { configMessage(error.message, "bad"); });
+    });
+  });
+
   var selectedConfigVersion = "";
   function renderConfigVersions(data) {
     var rows = data.versions || [];
@@ -3089,6 +3621,7 @@
         configMessage(error.message || "配置读取失败", "bad");
       });
     loadConfigVersions();
+    loadApprovals();
   }
   $("config-load").addEventListener("click", loadConfigDraft);
   $("config-save-draft").addEventListener("click", function () {
@@ -3109,20 +3642,19 @@
     }).catch(function (error) { configMessage(error.message || "草稿保存失败", "bad"); });
   });
   $("config-publish").addEventListener("click", function () {
-    var payload;
-    try { payload = parseConfig(); }
-    catch (error) { configMessage("配置 JSON 格式错误", "bad"); return; }
+    var approvalId = $("config-publish-approval").value;
+    if (!approvalId) { configMessage("请选择已批准的 approval_id", "bad"); return; }
     configMessage("发布中");
     fetch("/api/config/publish", {
       method: "POST", headers: requestHeaders(),
-      body: JSON.stringify({ payload: payload })
+      body: JSON.stringify({ approval_id: approvalId })
     }).then(function (response) {
       return readApiJson(response, "发布失败").then(function (body) {
         if (!response.ok || !body.ok) {
           throw new Error((body.error && body.error.msg) || "发布失败");
         }
         configMessage("已发布 " + body.data.version, "ok");
-        loadConfigVersions(); refresh();
+        loadConfigVersions(); loadApprovals(); refresh();
       });
     }).catch(function (error) { configMessage(error.message || "发布失败", "bad"); });
   });

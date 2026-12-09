@@ -6,6 +6,8 @@
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 
 from .onnx_yolo import _resize_bilinear
@@ -15,8 +17,6 @@ _STD = np.array([58.395, 57.12, 57.375], dtype=np.float32) / 255.0
 
 
 class RtmPoseEstimator:
-    model_version = "rtmpose-t-onnx"
-
     def __init__(self, model_path: str, threads: int = 8, crop_margin: float = 1.25):
         import onnxruntime as ort
 
@@ -27,6 +27,8 @@ class RtmPoseEstimator:
         self.session = ort.InferenceSession(
             model_path, sess_options=so, providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
+        self.execution_provider = self.session.get_providers()[0]
+        self.model_version = Path(model_path).name
         self.crop_margin = float(crop_margin)
 
     def estimate(self, image, box) -> dict:
@@ -49,16 +51,22 @@ class RtmPoseEstimator:
         resized = (resized - _MEAN) / _STD
         blob = np.ascontiguousarray(resized.transpose(2, 0, 1)[None])
         simcc_x, simcc_y = self.session.run(None, {self.input_name: blob})
+        if (simcc_x.ndim != 3 or simcc_y.ndim != 3
+                or simcc_x.shape[0] != 1 or simcc_y.shape[0] != 1
+                or simcc_x.shape[1] != 17 or simcc_y.shape[1] != 17):
+            raise RuntimeError(
+                f"RTMPose 输出形状不支持: {simcc_x.shape}, {simcc_y.shape}")
         px, py = simcc_x[0], simcc_y[0]       # (17, 384) / (17, 512)
         ix = px.argmax(axis=1)
         iy = py.argmax(axis=1)
 
-        def peak(prob_rows: np.ndarray, idx: np.ndarray) -> np.ndarray:
-            shifted = prob_rows - prob_rows.max(axis=1, keepdims=True)
-            e = np.exp(shifted)
-            return e[np.arange(len(idx)), idx] / e.sum(axis=1)
+        def peak(rows: np.ndarray, idx: np.ndarray) -> np.ndarray:
+            values = rows[np.arange(len(idx)), idx].astype(np.float32)
+            if rows.min() < 0.0 or rows.max() > 1.0:
+                values = 1.0 / (1.0 + np.exp(-np.clip(values, -30, 30)))
+            return np.clip(values, 0.0, 1.0)
 
-        conf = np.minimum(peak(px, ix), peak(py, iy))
+        conf = np.sqrt(peak(px, ix) * peak(py, iy))
         cw, ch = x2 - x1, y2 - y1
         kx = (ix / 2.0) / 192.0 * cw + x1
         ky = (iy / 2.0) / 256.0 * ch + y1

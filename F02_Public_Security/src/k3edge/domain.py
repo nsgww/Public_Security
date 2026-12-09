@@ -57,6 +57,19 @@ class Track:
     trail: list[tuple[float, float, float]] = field(default_factory=list)
 
 
+@dataclass(frozen=True)
+class PoseObservation:
+    """与轨迹关联的短时姿态结果；关键点为归一化 [x,y,confidence]。"""
+
+    track_id: int
+    ts: float
+    keypoints: list[list[float]]
+    score: float
+    model_version: str
+    inference_ms: float = 0.0
+    error: str = ""
+
+
 @dataclass
 class Frame:
     """视频帧。image 为 HxWx3 uint8（numpy），冒烟测试可为 None。"""
@@ -68,6 +81,10 @@ class Frame:
     source_id: str
     width: int
     height: int
+    media_ts: float | None = None
+    arrival_wall_ts: float | None = None
+    arrival_mono: float | None = None
+    stream_role: str = "sub"
 
 
 class EventStage(str, Enum):

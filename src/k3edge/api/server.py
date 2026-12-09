@@ -25,7 +25,8 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
 
 def _config_ui_enabled() -> bool:
-    return os.environ.get("K3_CONFIG_UI_ENABLED", "0") in ("1", "true", "yes", "on")
+    return os.environ.get(
+        "K3_CONFIG_UI_ENABLED", "1").lower() in ("1", "true", "yes", "on")
 
 
 def _config_ui_disabled(handler) -> bool:
@@ -44,7 +45,8 @@ class ApiContext:
                  preview_overlay_acquire=None, preview_overlay_release=None,
                  zones_get=None, zones_put=None,
                  sources_get=None, sources_put=None, models_get=None,
-                 models_put=None, f03_status=None,
+                 models_put=None, models_reload=None, f03_status=None,
+                 signal_mode_set=None,
                  f03_manual_crossing=None, f03_takeover=None,
                  image_detect=None,
                  config_reload=None, f01_thresholds_get=None,
@@ -70,6 +72,8 @@ class ApiContext:
         self.sources_put = sources_put
         self.models_get = models_get
         self.models_put = models_put
+        self.models_reload = models_reload
+        self.signal_mode_set = signal_mode_set
         self.f03_status = f03_status
         self.f03_manual_crossing = f03_manual_crossing
         self.f03_takeover = f03_takeover
@@ -347,6 +351,32 @@ class _Handler(BaseHTTPRequestHandler):
             except KeyError as exc:
                 self._err("E_NOT_FOUND", str(exc), 404)
             return
+        if path == "/api/audit":
+            actor = self._require_any_role()
+            if actor is None:
+                return
+            try:
+                limit = int(qs.get("limit", ["100"])[0])
+            except ValueError:
+                limit = 100
+            limit = max(1, min(limit, 1000))
+            items = self.ctx.audit.tail(limit)
+            self.ctx.audit.log(actor, "audit_view", limit=limit,
+                               count=len(items))
+            self._ok({"items": items})
+            return
+        if path == "/api/audit/export":
+            actor = self._require_any_role()
+            if actor is None:
+                return
+            try:
+                with open(self.ctx.audit.path, "rb") as stream:
+                    data = stream.read()
+            except OSError:
+                data = b""
+            self.ctx.audit.log(actor, "audit_export", bytes=len(data))
+            self._send_bytes(data, "application/x-ndjson")
+            return
         if path == "/api/sources":
             try:
                 self.ctx.auth.require(self._token(), "admin", "config")
@@ -378,6 +408,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path == "/api/models":
             self._put_model()
+            return
+        if path == "/api/signal/mode":
+            self._put_signal_mode()
             return
         if path not in ("/api/zones", "/api/sources", "/api/thresholds"):
             self._err("E_NOT_FOUND", "route_not_found", 404)
@@ -474,6 +507,28 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        if path == "/api/reload":
+            try:
+                self.ctx.auth.require(self._token(), "admin", "config")
+            except AuthError as e:
+                self._err("E_UNAUTHORIZED", str(e), 401)
+                return
+            if not callable(self.ctx.models_reload):
+                self._err("E_MODELS_NOT_READY", "models_not_ready", 404)
+                return
+            try:
+                data = self.ctx.models_reload(self._body())
+            except KeyError as exc:
+                self._err("E_NOT_FOUND", str(exc), 404)
+                return
+            except ValueError as exc:
+                self._err("E_BAD_MODEL", str(exc), 400)
+                return
+            except (OSError, RuntimeError) as exc:
+                self._err("E_MODEL_SWITCH", str(exc), 500)
+                return
+            self._ok(data)
+            return
         if path == "/api/detect/image":
             self._detect_image()
             return
@@ -644,8 +699,15 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             data = save_draft(self.ctx.config_path, role, payload)
         except (ValueError, OSError, TypeError) as exc:
+            self.ctx.audit.log(
+                role, "config_draft_failed",
+                config_path=self.ctx.config_path, error=str(exc))
             self._err("E_CONFIG_DRAFT", str(exc), 400)
             return
+        self.ctx.audit.log(
+            role, "config_draft",
+            config_path=self.ctx.config_path,
+            draft_version=data.get("version") if isinstance(data, dict) else "")
         self._ok(data)
 
     def _config_action(self, action: str) -> None:
@@ -664,20 +726,42 @@ class _Handler(BaseHTTPRequestHandler):
                 data = publish(
                     self.ctx.config_path, role,
                     payload if isinstance(payload, dict) else None)
-                if self.ctx.config_reload:
+                if self.ctx.config_reload and not data.get("idempotent"):
                     self.ctx.config_reload(role)
             else:
                 version = str(body.get("version", ""))
                 if not version:
                     raise ValueError("version_required")
                 data = rollback(self.ctx.config_path, role, version)
-                if self.ctx.config_reload:
+                if self.ctx.config_reload and not data.get("idempotent"):
                     self.ctx.config_reload(role)
         except (ValueError, OSError, TypeError) as exc:
+            self.ctx.audit.log(
+                role, f"config_{action}_failed",
+                config_path=self.ctx.config_path, error=str(exc))
             self._err("E_CONFIG_ACTION", str(exc), 400)
             return
         self.ctx.audit.log(role, f"config_{action}",
                        config_path=self.ctx.config_path, **data)
+        self._ok(data)
+
+    def _put_signal_mode(self) -> None:
+        try:
+            role = self.ctx.auth.require(self._token(), "admin", "config")
+        except AuthError as exc:
+            self._err("E_UNAUTHORIZED", str(exc), 401)
+            return
+        if not callable(self.ctx.signal_mode_set):
+            self._err("E_SIGNAL_NOT_READY", "signal_not_ready", 404)
+            return
+        body = self._body()
+        try:
+            data = self.ctx.signal_mode_set(
+                str(body.get("mode", "")),
+                actor=role, reason=str(body.get("reason", "")))
+        except ValueError as exc:
+            self._err("E_BAD_SIGNAL_MODE", str(exc), 400)
+            return
         self._ok(data)
 
     # ---------------- SSE ----------------

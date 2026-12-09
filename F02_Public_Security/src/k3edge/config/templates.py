@@ -1,0 +1,157 @@
+"""Built-in F01/F02/F03 scene templates applied to configuration drafts."""
+from __future__ import annotations
+
+import copy
+
+from .versions import get_current_payload, get_draft, save_draft
+
+_TEMPLATES = {
+    "f01-gathering-default": {
+        "id": "f01-gathering-default", "name": "F01 人员聚集默认模板",
+        "scenario": "F01", "description": "人员聚集与排队基础模板。",
+        "requires_zone_calibration": True,
+        "zones": [
+            {"zone_id": "人员聚集区", "kind": "polygon",
+             "points": [[.08, .25], [.92, .25], [.92, .94], [.08, .94]],
+             "attrs": {"label": "人员聚集区", "category": "watch"}},
+            {"zone_id": "排队区", "kind": "polygon",
+             "points": [[.15, .55], [.55, .55], [.55, .94], [.15, .94]],
+             "attrs": {"label": "排队区", "category": "queue"}},
+            {"zone_id": "边缘排除区", "kind": "polygon",
+             "points": [[0, 0], [.06, 0], [.06, 1], [0, 1]],
+             "attrs": {"label": "边缘排除区", "category": "exclude",
+                       "exclude": True}}],
+        "thresholds": {
+            "warn_n": 8, "warn_s": 2, "esc_n": 12, "esc_s": 2,
+            "rec_n": 3, "rec_s": 2, "queue_warn_n": 6,
+            "queue_warn_s": 5, "queue_esc_n": 10,
+            "queue_esc_s": 5, "queue_rec_n": 3, "queue_rec_s": 3},
+        "samples": {"positive": ["多人持续聚集", "队伍持续超限"],
+                    "negative": ["零散路过", "排除区内人员"]}},
+    "f02-fence-default": {
+        "id": "f02-fence-default", "name": "F02 护栏翻越默认模板",
+        "scenario": "F02", "description": "护栏两侧及合法开口基础模板。",
+        "requires_zone_calibration": True,
+        "zones": [
+            {"zone_id": "A侧", "kind": "polygon",
+             "points": [[0, .2], [.45, .2], [.45, .9], [0, .9]],
+             "attrs": {"label": "A侧", "category": "side_a"}},
+            {"zone_id": "护栏带", "kind": "band",
+             "points": [[.45, .2], [.55, .2], [.55, .9], [.45, .9]],
+             "attrs": {"label": "护栏带", "category": "fence_band"}},
+            {"zone_id": "B侧", "kind": "polygon",
+             "points": [[.55, .2], [1, .2], [1, .9], [.55, .9]],
+             "attrs": {"label": "B侧", "category": "side_b"}},
+            {"zone_id": "合法开口", "kind": "polygon",
+             "points": [[.42, 0], [.58, 0], [.58, .16], [.42, .16]],
+             "attrs": {"label": "合法开口", "category": "opening",
+                       "opening": True}},
+            {"zone_id": "遮挡区", "kind": "polygon",
+             "points": [[.42, .62], [.58, .62], [.58, .86], [.42, .86]],
+             "attrs": {"label": "遮挡区", "category": "occlusion"}}],
+        "thresholds": {"dedupe_window_s": 5, "occlusion_grace_s": .8,
+                       "band_timeout_s": 15},
+        "samples": {"positive": ["跨越护栏带到另一侧"],
+                    "negative": ["从合法开口通行", "沿护栏行走"]}},
+    "f03-school-default": {
+        "id": "f03-school-default", "name": "F03 校门护学默认模板",
+        "scenario": "F03", "description": "候行、斑马线和冲突车道基础模板。",
+        "requires_zone_calibration": True,
+        "zones": [
+            {"zone_id": "候行区", "kind": "polygon",
+             "points": [[.05, .58], [.30, .58], [.30, .94], [.05, .94]],
+             "attrs": {"label": "候行区", "category": "waiting"}},
+            {"zone_id": "斑马线", "kind": "polygon",
+             "points": [[.30, .42], [.68, .42], [.68, .78], [.30, .78]],
+             "attrs": {"label": "斑马线", "category": "zebra"}},
+            {"zone_id": "机动车道", "kind": "polygon",
+             "points": [[.28, .2], [.96, .2], [.96, .82], [.28, .82]],
+             "attrs": {"label": "机动车道", "category": "vehicle_lane",
+                       "lane_id": "lane-1"}},
+            {"zone_id": "停止线", "kind": "line",
+             "points": [[.34, .72], [.72, .72]],
+             "attrs": {"label": "停止线", "category": "stop_line",
+                       "lane_id": "lane-1", "direction": "left"}},
+            {"zone_id": "冲突区", "kind": "polygon",
+             "points": [[.38, .44], [.65, .44], [.65, .72], [.38, .72]],
+             "attrs": {"label": "冲突区", "category": "conflict",
+                       "lane_id": "lane-1"}}],
+        "thresholds": {
+            "req_n": 1, "req_s": 2, "esc_n": 5, "esc_s": 3,
+            "yield_min_speed": .015, "queue_speed": .005,
+            "jitter_threshold": .45, "min_confidence": .35},
+        "samples": {"positive": ["候行持续达到门限", "冲突车辆未停让"],
+                    "negative": ["行人远离冲突区", "车辆停车让行"]}},
+}
+
+
+def list_templates() -> dict:
+    return {"items": [{
+        key: copy.deepcopy(template[key]) for key in (
+            "id", "name", "scenario", "description",
+            "requires_zone_calibration", "samples")
+    } for template in _TEMPLATES.values()]}
+
+
+def template_detail(template_id: str) -> dict:
+    template = _TEMPLATES.get(str(template_id))
+    if template is None:
+        raise KeyError(f"template_not_found: {template_id}")
+    return copy.deepcopy(template)
+
+
+def apply_template(config_path: str, actor: str, template_id: str,
+                   camera_id: str) -> dict:
+    template = template_detail(template_id)
+    if not config_path:
+        raise ValueError("config_path_not_available")
+    payload = get_draft(config_path) or get_current_payload(config_path)
+    target = next((
+        scenario for scenario in payload.get("scenarios", []) or []
+        if str(scenario.get("scenario", "")) == template["scenario"]
+        and str(scenario.get("camera_id", "")) == str(camera_id)), None)
+    if target is None:
+        raise ValueError(
+            f"scenario_not_found: {template['scenario']}@{camera_id}")
+    target["zones"] = copy.deepcopy(template["zones"])
+    target.setdefault("params", {}).update(
+        copy.deepcopy(template["thresholds"]))
+    draft = save_draft(config_path, actor, payload)
+    return {
+        "template": template, "camera_id": str(camera_id), "draft": draft,
+        "published": False, "requires_zone_calibration": True}
+
+
+def copy_scenario_config(config_path: str, actor: str, scenario: str,
+                         source_camera_id: str, target_camera_id: str,
+                         include_calendar: bool = False) -> dict:
+    """Copy only zones/params between two existing points of one scenario."""
+    del include_calendar
+    if str(source_camera_id) == str(target_camera_id):
+        raise ValueError("source_and_target_must_differ")
+    payload = get_draft(config_path) or get_current_payload(config_path)
+    rows = payload.get("scenarios", []) or []
+    source = next((item for item in rows
+                   if str(item.get("scenario", "")) == str(scenario)
+                   and str(item.get("camera_id", ""))
+                   == str(source_camera_id)), None)
+    target = next((item for item in rows
+                   if str(item.get("scenario", "")) == str(scenario)
+                   and str(item.get("camera_id", ""))
+                   == str(target_camera_id)), None)
+    if source is None:
+        raise ValueError(
+            f"scenario_not_found: {scenario}@{source_camera_id}")
+    if target is None:
+        raise ValueError(
+            f"scenario_not_found: {scenario}@{target_camera_id}")
+    target["zones"] = copy.deepcopy(source.get("zones", []) or [])
+    target["params"] = copy.deepcopy(source.get("params", {}) or {})
+    draft = save_draft(config_path, actor, payload)
+    return {
+        "scenario": str(scenario),
+        "source_camera_id": str(source_camera_id),
+        "target_camera_id": str(target_camera_id),
+        "draft": draft, "published": False,
+        "requires_zone_calibration": True,
+    }

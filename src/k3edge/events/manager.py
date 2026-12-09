@@ -252,19 +252,24 @@ class EventManager:
 
     # ---------------- 人工处置 ----------------
 
-    def ack(self, event_id: str, by: str, note: str = "") -> Event:
+    def ack(self, event_id: str, by: str, note: str = "",
+            result: str = "ack") -> Event:
         ev = self.store.get(event_id)
         if ev is None:
             raise KeyError(event_id)
         if ev.stage is EventStage.CLOSED:
             raise ValueError("event_already_closed")
+        if result not in ("ack", "reject"):
+            raise ValueError("invalid_disposition_result")
         ev.stage = EventStage.CLOSED
         ev.ack_by = by
         ev.ack_note = note
+        ev.detail["disposition_result"] = result
         ev.detail.setdefault("history", []).append(
-            {"stage": EventStage.CLOSED.value, "ts": ev.event_time, "by": by})
+            {"stage": EventStage.CLOSED.value, "ts": ev.event_time, "by": by,
+             "result": result})
         self.store.upsert(ev)
         if self._audit is not None:
-            self._audit.log(by, "event_ack", event_id=event_id, note=note)
+            self._audit.log(by, f"event_{result}", event_id=event_id, note=note)
         self._publish(ev)
         return ev

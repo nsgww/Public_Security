@@ -17,6 +17,9 @@ from .loader import load_site
 _LOCK = threading.RLock()
 MAX_VERSIONS = 20
 VERSION_RE = re.compile(r"cfg-v(\d{4})$")
+_META_FIELDS = {
+    "config_version", "_published_at", "_published_by", "_current_version",
+}
 
 
 def version_dir(config_path: str) -> Path:
@@ -131,6 +134,11 @@ def get_current_payload(config_path: str) -> dict:
     return _read_yaml(Path(config_path))
 
 
+def _comparable_payload(data: dict) -> dict:
+    return {key: value for key, value in data.items()
+            if key not in _META_FIELDS}
+
+
 def publish(config_path: str, actor: str, payload: dict | None = None) -> dict:
     candidate_path = Path(config_path).with_suffix(".candidate.yaml")
     try:
@@ -145,8 +153,22 @@ def publish(config_path: str, actor: str, payload: dict | None = None) -> dict:
                 if not isinstance(payload, dict):
                     raise ValueError("payload 必须是配置对象")
                 data = dict(payload)
-            if data.get("site_id") != _read_yaml(Path(config_path)).get("site_id"):
+            current = _read_yaml(Path(config_path))
+            if data.get("site_id") != current.get("site_id"):
                 raise ValueError("site_id 不能修改")
+            current_version = str(current.get("_current_version", ""))
+            if (current_version
+                    and _comparable_payload(data)
+                    == _comparable_payload(current)):
+                if source_path is not None:
+                    source_path.unlink(missing_ok=True)
+                return {
+                    "version": current_version,
+                    "published_at": str(current.get("_published_at", "")),
+                    "published_by": str(current.get("_published_by", actor)),
+                    "idempotent": True,
+                    **_validate_file(Path(config_path)),
+                }
             data.pop("_published_at", None)
             data.pop("_published_by", None)
             data.pop("_current_version", None)
@@ -157,7 +179,6 @@ def publish(config_path: str, actor: str, payload: dict | None = None) -> dict:
             root = version_dir(config_path)
             root.mkdir(parents=True, exist_ok=True)
 
-            current = _read_yaml(Path(config_path))
             version, target = _new_version_path(root)
             now = datetime.now(timezone.utc).astimezone().isoformat(
                 timespec="seconds")
@@ -216,9 +237,16 @@ def rollback(config_path: str, actor: str, version: str) -> dict:
             if not target.exists():
                 raise ValueError(f"版本不存在: {version}")
             data = _read_yaml(target)
-            if data.get("site_id") != _read_yaml(Path(config_path)).get("site_id"):
-                raise ValueError("site_id 不匹配，禁止回滚")
             current = _read_yaml(Path(config_path))
+            if data.get("site_id") != current.get("site_id"):
+                raise ValueError("site_id 不匹配，禁止回滚")
+            if str(current.get("_current_version", "")) == version:
+                return {
+                    "version": version,
+                    "rollback_by": actor,
+                    "idempotent": True,
+                    **_validate_file(Path(config_path)),
+                }
             backup = Path(config_path).with_suffix(".previous.yaml")
             shutil.copyfile(config_path, backup)
             data["config_version"] = version

@@ -46,3 +46,4 @@ notify:
 evidence:
   pre_s: 10
   post_s: 20
+  retention_days: 30

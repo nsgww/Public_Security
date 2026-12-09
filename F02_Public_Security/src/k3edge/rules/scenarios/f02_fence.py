@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from ...config.models import ScenarioCfg
-from ...domain import ObjClass, Severity, Track
+from ...domain import ObjClass, PoseObservation, Severity, Track
 from ..engine import RuleHit
 from ..geometry import point_in_polygon
 
@@ -26,6 +26,10 @@ class _CrossingState:
     entered_at: float = 0.0
     suppressed: bool = False
     occluded: bool = False
+    pose_samples: int = 0
+    pose_best_score: float = 0.0
+    pose_strong: bool = False
+    pose_last_ts: float = 0.0
 
 
 class F02FenceRule:
@@ -80,6 +84,11 @@ class F02FenceRule:
             0.0, float(cfg.params.get("occlusion_grace_s", 0.8)))
         self.band_timeout_s = max(
             0.0, float(cfg.params.get("band_timeout_s", 15.0)))
+        self.pose_required = bool(cfg.params.get("pose_required", True))
+        self.pose_keypoint_conf = float(
+            cfg.params.get("pose_keypoint_conf", 0.5))
+        self.pose_required_points = int(
+            cfg.params.get("pose_required_lower_body_points", 4))
         self._state: dict[int, _CrossingState] = {}
         self._last_event_ts: dict[tuple[str, int], float] = {}
 
@@ -146,6 +155,7 @@ class F02FenceRule:
             "review_required": True,
             "review_reason": reason,
             "direction": self._direction(state.origin),
+            **self._pose_payload(state),
         })
 
     def _expire_dedupe(self, ts: float) -> None:
@@ -153,8 +163,57 @@ class F02FenceRule:
             if ts - event_ts > self.dedupe_window_s:
                 self._last_event_ts.pop(key, None)
 
-    def update(self, ts: float, tracks: list[Track]) -> list[RuleHit]:
+    def pose_candidates(self, tracks: list[Track]) -> list[Track]:
+        """仅返回已进入或即将进入护栏带的人员，供 App 限频姿态推理。"""
+        candidates = []
+        for track in tracks:
+            if track.cls is not ObjClass.PERSON or track.coast > 0:
+                continue
+            state = self._state.get(track.track_id)
+            if state and state.phase == _S_IN_BAND:
+                candidates.append(track)
+                continue
+            if state and state.phase == _S_SIDE:
+                loc, segment_id = self._loc(
+                    track.det.foot, state.segment_id)
+                if loc == "band" and segment_id == state.segment_id:
+                    candidates.append(track)
+        return candidates
+
+    def _record_pose(self, state: _CrossingState,
+                     pose: PoseObservation | None) -> None:
+        if pose is None or pose.ts <= state.pose_last_ts:
+            return
+        state.pose_last_ts = pose.ts
+        state.pose_samples += 1
+        state.pose_best_score = max(state.pose_best_score, pose.score)
+        reliable = []
+        for index in range(11, min(17, len(pose.keypoints))):
+            point = pose.keypoints[index]
+            if len(point) >= 3 and float(point[2]) >= self.pose_keypoint_conf:
+                reliable.append((float(point[0]), float(point[1])))
+        if len(reliable) < self.pose_required_points:
+            return
+        locations = {
+            self._loc(point, state.segment_id)[0] for point in reliable
+        }
+        state.pose_strong = state.pose_strong or (
+            ("a" in locations and "b" in locations)
+            or ("band" in locations
+                and ("a" in locations or "b" in locations)))
+
+    @staticmethod
+    def _pose_payload(state: _CrossingState) -> dict:
+        return {
+            "pose_samples": state.pose_samples,
+            "pose_best_score": round(state.pose_best_score, 4),
+            "pose_crossing_evidence": state.pose_strong,
+        }
+
+    def update(self, ts: float, tracks: list[Track],
+               poses: dict[int, PoseObservation] | None = None) -> list[RuleHit]:
         hits: list[RuleHit] = []
+        poses = poses or {}
         alive = set()
         self._expire_dedupe(ts)
         for t in tracks:
@@ -224,6 +283,7 @@ class F02FenceRule:
                     state.suppressed = (
                         last_event_ts is not None
                         and ts - last_event_ts <= self.dedupe_window_s)
+                    self._record_pose(state, poses.get(t.track_id))
                     if not state.suppressed:
                         self._last_event_ts[dedupe_key] = ts
                         band = self.segments[state.segment_id]["fence_band"]
@@ -234,6 +294,7 @@ class F02FenceRule:
                             "zone_id": band.zone_id,
                             "candidate": True,
                             "direction": self._direction(state.origin),
+                            **self._pose_payload(state),
                         }))
                 elif loc in ("a", "b") and segment_id:
                     # Reset the origin when a person moves to another side or
@@ -241,6 +302,7 @@ class F02FenceRule:
                     state.origin = loc
                     state.segment_id = segment_id
             elif state.phase == _S_IN_BAND:
+                self._record_pose(state, poses.get(t.track_id))
                 if (self.band_timeout_s > 0
                         and ts - state.entered_at >= self.band_timeout_s):
                     if not state.suppressed:
@@ -251,7 +313,14 @@ class F02FenceRule:
                 destination = "b" if state.origin == "a" else "a"
                 if loc == destination and segment_id == state.segment_id:
                     if not state.suppressed:
-                        review = state.occluded
+                        pose_review = (
+                            self.pose_required and not state.pose_strong)
+                        review = state.occluded or pose_review
+                        review_reason = (
+                            "occluded_exit" if state.occluded
+                            else "pose_low_confidence"
+                            if state.pose_samples
+                            else "pose_unavailable")
                         hits.append(RuleHit(
                             "event_escalate", ts,
                             Severity.WARN if review else Severity.CRITICAL, {
@@ -261,8 +330,9 @@ class F02FenceRule:
                                 "candidate": False,
                                 "review_required": review,
                                 "review_reason": (
-                                    "occluded_exit" if review else ""),
+                                    review_reason if review else ""),
                                 "direction": self._direction(state.origin),
+                                **self._pose_payload(state),
                             }))
                         self._last_event_ts[
                             (state.segment_id, t.track_id)] = ts

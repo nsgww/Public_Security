@@ -19,7 +19,7 @@ import time
 from ..domain import Event, EventStage, iso_from_ts
 from ..rules.engine import RuleHit
 from .evidence import save_snapshot
-from .privacy import protect_people
+from .privacy import protect_privacy
 from .store import EventStore
 
 _STAGE_BY_KIND = {
@@ -366,19 +366,26 @@ class EventManager:
     def _attach_evidence(self, ev: Event, frame, tag: str, fps: float,
                          detections=None) -> None:
         image = frame.image if frame is not None else None
-        if image is not None and ev.scenario == "F01":
-            image, protected = protect_people(image, detections)
-            ev.detail["privacy"] = {
-                "method": "head_region_blur",
-                "regions": protected,
-            }
-        if ev.scenario == "F01" and tag != "new":
-            return
+        regions = []
+        if image is not None:
+            image, regions = protect_privacy(
+                image, detections, policy="strict")
+        privacy_processed = image is not None
+        privacy_applied = bool(regions)
+        ev.detail["privacy"] = {
+            "processed": privacy_processed,
+            "applied": privacy_applied,
+            "policy": "strict",
+            "regions": regions,
+        }
         path, digest = save_snapshot(image, self.evidence_dir, ev.event_id, tag)
         if path:
             ev.evidence_ref = path
             ev.detail.setdefault("evidence", []).append(
-                {"stage": tag, "kind": "snapshot", "path": path, "sha256": digest})
+                {"stage": tag, "kind": "snapshot", "path": path,
+                 "sha256": digest,
+                 "privacy_processed": privacy_processed,
+                 "privacy_applied": privacy_applied})
         if self._clip_recorder is not None and image is not None:
             trigger_ts = frame.ts if frame is not None else None
             self._clip_recorder.submit(ev.camera_id, ev.event_id, tag, fps,
@@ -400,6 +407,10 @@ class EventManager:
             "sha256": digest, "duration_s": duration_s,
             "truncated": truncated, "start_iso": start_iso,
             "end_iso": end_iso, "source_uri": source_uri,
+            "privacy_processed": bool(getattr(
+                self._clip_recorder, "privacy_evidence", False)),
+            "privacy_applied": bool(getattr(
+                self._clip_recorder, "privacy_evidence", False)),
         })
         self.store.upsert(ev)
         if self._audit is not None:
@@ -409,20 +420,25 @@ class EventManager:
 
     # ---------------- 人工处置 ----------------
 
-    def ack(self, event_id: str, by: str, note: str = "") -> Event:
+    def ack(self, event_id: str, by: str, note: str = "",
+            result: str = "ack") -> Event:
         ev = self.store.get(event_id)
         if ev is None:
             raise KeyError(event_id)
         if ev.stage is EventStage.CLOSED:
             raise ValueError("event_already_closed")
+        if result not in ("ack", "reject"):
+            raise ValueError("invalid_disposition_result")
         ev.stage = EventStage.CLOSED
         ev.status_version += 1
         ev.ack_by = by
         ev.ack_note = note
+        ev.detail["disposition_result"] = result
         ev.detail.setdefault("history", []).append(
-            {"stage": EventStage.CLOSED.value, "ts": ev.event_time, "by": by})
+            {"stage": EventStage.CLOSED.value, "ts": ev.event_time, "by": by,
+             "result": result})
         self.store.upsert(ev)
         if self._audit is not None:
-            self._audit.log(by, "event_ack", event_id=event_id, note=note)
+            self._audit.log(by, f"event_{result}", event_id=event_id, note=note)
         self._publish(ev)
         return ev

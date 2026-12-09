@@ -3,6 +3,11 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PID_FILE="$ROOT/data/demo.pid"
 LOG_FILE="$ROOT/data/demo.log"
+DEFAULT_PYTHON="$ROOT/../.venv/bin/python"
+if [ ! -x "$DEFAULT_PYTHON" ]; then
+  DEFAULT_PYTHON="python3"
+fi
+PYTHON_BIN="${K3_PYTHON:-$DEFAULT_PYTHON}"
 mkdir -p "$ROOT/data"
 cd "$ROOT"
 
@@ -16,7 +21,7 @@ case "${1:-run}" in
     exec env K3_PREVIEW_FPS="${K3_PREVIEW_FPS:-12}" \
       K3_PREVIEW_MAX_HEIGHT="${K3_PREVIEW_MAX_HEIGHT:-480}" \
       K3_PREVIEW_JPEG_QUALITY="${K3_PREVIEW_JPEG_QUALITY:-72}" \
-      python3 -u scripts/run_demo.py --config config/site.yaml \
+      "$PYTHON_BIN" -u scripts/run_demo.py --config config/site.yaml \
       --detector onnx --loop --port 18103 --data "$ROOT/data"
     ;;
   bg)
@@ -31,7 +36,7 @@ case "${1:-run}" in
     env K3_PREVIEW_FPS="${K3_PREVIEW_FPS:-12}" \
       K3_PREVIEW_MAX_HEIGHT="${K3_PREVIEW_MAX_HEIGHT:-480}" \
       K3_PREVIEW_JPEG_QUALITY="${K3_PREVIEW_JPEG_QUALITY:-72}" \
-      nohup python3 -u scripts/run_demo.py --config config/site.yaml \
+      nohup "$PYTHON_BIN" -u scripts/run_demo.py --config config/site.yaml \
       --detector onnx --loop --port 18103 --data "$ROOT/data" \
       > "$LOG_FILE" 2>&1 < /dev/null &
     echo $! > "$PID_FILE"

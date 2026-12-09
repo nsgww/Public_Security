@@ -1,4 +1,4 @@
-"""通知外发：本地落盘 + 去重 + 恢复补传。
+﻿"""通知外发：本地落盘 + 去重 + 恢复补传。
 
 对应需求：断网时本地暂存、恢复后补传；按 (event_id, status_version) 去重。
 实现：每条通知先写 outbox/pending/<seq>_<eid8>_<stage>_v<version>.json，
@@ -171,6 +171,33 @@ class Outbox:
             "delivery_mode": "webhook" if self.webhook_url else "record_only",
         }
 
+    @_locked
+    def records_for_event(self, event_id: str, limit: int = 50) -> list[dict]:
+        records = []
+        for directory, status in ((self.pending_dir, "pending"),
+                                  (self.sent_dir, "sent")):
+            for name in sorted(os.listdir(directory)):
+                if not name.endswith(".json"):
+                    continue
+                try:
+                    with open(os.path.join(directory, name),
+                              encoding="utf-8") as stream:
+                        payload = json.load(stream)
+                except (OSError, ValueError):
+                    continue
+                event = payload.get("event", {})
+                if event.get("event_id") != event_id:
+                    continue
+                records.append({
+                    "file": name,
+                    "status": status,
+                    "stage": event.get("stage", ""),
+                    "status_version": event.get("status_version", 1),
+                    "queued_ts": payload.get("queued_ts"),
+                })
+        records.sort(key=lambda item: (item.get("queued_ts") or 0,
+                                       item.get("file", "")))
+        return records[-max(1, int(limit)):]
     @_locked
     def flush(self) -> int:
         """尝试投递全部积压。返回成功条数。webhook 为空 = 仅记录模式。"""

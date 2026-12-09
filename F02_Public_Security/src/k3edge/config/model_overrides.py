@@ -129,17 +129,42 @@ def normalize_pose(raw: dict) -> dict:
         raise ValueError("姿势模型 path 必须是绝对路径")
     if Path(path).suffix.lower() != ".onnx":
         raise ValueError("姿势模型文件必须是 .onnx")
-    input_size = int(raw.get("input_size", 640))
+    threads = int(raw.get("threads", 8))
+    crop_margin = float(raw.get("crop_margin", 1.25))
     conf = float(raw.get("conf", 0.5))
-    if not 32 <= input_size <= 4096:
-        raise ValueError("input_size 必须在 32..4096")
+    min_box_px = int(raw.get("min_box_px", 64))
+    sample_interval_s = float(raw.get("sample_interval_s", 0.4))
+    max_samples_per_track = int(raw.get("max_samples_per_track", 3))
+    cache_ttl_s = float(raw.get("cache_ttl_s", 1.5))
+    required_lower_body_points = int(
+        raw.get("required_lower_body_points", 4))
+    if not 1 <= threads <= 64:
+        raise ValueError("threads 必须在 1..64")
+    if not 1.0 <= crop_margin <= 2.0:
+        raise ValueError("crop_margin 必须在 1.0..2.0")
     if not 0.0 <= conf <= 1.0:
         raise ValueError("conf 必须在 0..1")
+    if not 16 <= min_box_px <= 4096:
+        raise ValueError("min_box_px 必须在 16..4096")
+    if not 0.05 <= sample_interval_s <= 10.0:
+        raise ValueError("sample_interval_s 必须在 0.05..10")
+    if not 1 <= max_samples_per_track <= 20:
+        raise ValueError("max_samples_per_track 必须在 1..20")
+    if not 0.1 <= cache_ttl_s <= 30.0:
+        raise ValueError("cache_ttl_s 必须在 0.1..30")
+    if not 1 <= required_lower_body_points <= 6:
+        raise ValueError("required_lower_body_points 必须在 1..6")
     return {
         "backend": backend,
         "path": path,
-        "input_size": input_size,
+        "threads": threads,
+        "crop_margin": crop_margin,
         "conf": conf,
+        "min_box_px": min_box_px,
+        "sample_interval_s": sample_interval_s,
+        "max_samples_per_track": max_samples_per_track,
+        "cache_ttl_s": cache_ttl_s,
+        "required_lower_body_points": required_lower_body_points,
     }
 
 

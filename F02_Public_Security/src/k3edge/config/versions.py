@@ -1,6 +1,8 @@
 """Full-site config version lifecycle: draft, validate, publish and rollback."""
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -17,6 +19,13 @@ from .loader import load_site
 _LOCK = threading.RLock()
 MAX_VERSIONS = 20
 VERSION_RE = re.compile(r"cfg-v(\d{4})$")
+_META_FIELDS = {
+    "config_version", "_published_at", "_published_by", "_current_version",
+}
+_SIDECAR_SUFFIXES = (
+    ".zones.json", ".sources.json", ".thresholds.json", ".models.json",
+    ".cameras.json",
+)
 
 
 def version_dir(config_path: str) -> Path:
@@ -39,6 +48,115 @@ def _atomic_write_text(path: Path, text: str) -> None:
         except OSError:
             pass
         raise
+
+
+def _atomic_write_bytes(path: Path, payload: bytes) -> None:
+    path = Path(path)
+    handle, tmp_name = tempfile.mkstemp(
+        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _sidecar_path(config_path: str | Path, suffix: str) -> Path:
+    return Path(config_path).with_suffix(suffix)
+
+
+def _sidecar_state(config_path: str | Path) -> dict[str, bytes | None]:
+    return {
+        suffix: (path.read_bytes() if path.is_file() else None)
+        for suffix in _SIDECAR_SUFFIXES
+        for path in (_sidecar_path(config_path, suffix),)
+    }
+
+
+def _manifest_path(root: Path, version: str) -> Path:
+    return root / f"{version}.bundle.json"
+
+
+def _bundle_sidecar_path(root: Path, version: str, suffix: str) -> Path:
+    return root / f"{version}{suffix}"
+
+
+def _write_sidecar_bundle(root: Path, version: str,
+                          state: dict[str, bytes | None]) -> None:
+    files = {}
+    for suffix, payload in state.items():
+        target = _bundle_sidecar_path(root, version, suffix)
+        if payload is None:
+            target.unlink(missing_ok=True)
+            files[suffix] = None
+            continue
+        _atomic_write_bytes(target, payload)
+        files[suffix] = {
+            "file": target.name,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
+    _atomic_write_text(_manifest_path(root, version), json.dumps({
+        "schema": 1, "version": version, "sidecars": files,
+    }, ensure_ascii=False, indent=2))
+
+
+def _read_sidecar_bundle(root: Path, version: str
+                         ) -> dict[str, bytes | None] | None:
+    manifest_path = _manifest_path(root, version)
+    if not manifest_path.is_file():
+        return None
+    data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if data.get("schema") != 1 or data.get("version") != version:
+        raise ValueError(f"配置版本旁路清单无效: {version}")
+    entries = data.get("sidecars")
+    if not isinstance(entries, dict):
+        raise ValueError(f"配置版本旁路清单无效: {version}")
+    state = {}
+    for suffix in _SIDECAR_SUFFIXES:
+        entry = entries.get(suffix)
+        if entry is None:
+            state[suffix] = None
+            continue
+        if not isinstance(entry, dict) or not entry.get("file"):
+            raise ValueError(f"配置版本旁路项无效: {version}{suffix}")
+        path = root / str(entry["file"])
+        payload = path.read_bytes()
+        if hashlib.sha256(payload).hexdigest() != entry.get("sha256"):
+            raise ValueError(f"配置版本旁路校验失败: {version}{suffix}")
+        state[suffix] = payload
+    return state
+
+
+def _apply_sidecar_state(config_path: str | Path,
+                         state: dict[str, bytes | None]) -> None:
+    for suffix, payload in state.items():
+        path = _sidecar_path(config_path, suffix)
+        if payload is None:
+            path.unlink(missing_ok=True)
+        else:
+            _atomic_write_bytes(path, payload)
+
+
+def _remove_sidecars(config_path: str | Path) -> None:
+    for suffix in _SIDECAR_SUFFIXES:
+        _sidecar_path(config_path, suffix).unlink(missing_ok=True)
+
+
+def _validate_with_sidecars(candidate: Path,
+                            state: dict[str, bytes | None]) -> dict:
+    _apply_sidecar_state(candidate, state)
+    try:
+        return _validate_file(candidate)
+    finally:
+        for suffix in _SIDECAR_SUFFIXES:
+            _sidecar_path(candidate, suffix).unlink(missing_ok=True)
 
 
 def _read_yaml(path: Path) -> dict:
@@ -72,7 +190,7 @@ def load_for_hot_reload(path: Path):
 def _new_version_path(root: Path) -> tuple[str, Path]:
     max_no = 0
     for child in root.iterdir():
-        match = VERSION_RE.fullmatch(child.name)
+        match = VERSION_RE.fullmatch(child.stem)
         if match and child.is_file():
             max_no = max(max_no, int(match.group(1)))
     no = max_no + 1
@@ -96,6 +214,7 @@ def _snapshot_versions(root: Path) -> list[dict]:
             "updated_at": str(data.get("_published_at", "")),
             "published_by": str(data.get("_published_by", "")),
             "current": path.stem == data.get("_current_version", ""),
+            "bundled": _manifest_path(root, path.stem).is_file(),
         })
     return rows
 
@@ -112,6 +231,7 @@ def save_draft(config_path: str, actor: str, payload: dict) -> dict:
     _atomic_write_text(
         draft_path, yaml.safe_dump(payload, allow_unicode=True,
                                    sort_keys=False, default_flow_style=False))
+    _apply_sidecar_state(draft_path, _sidecar_state(config_path))
     summary = _validate_file(draft_path)
     return {
         "draft_path": str(draft_path),
@@ -131,6 +251,11 @@ def get_current_payload(config_path: str) -> dict:
     return _read_yaml(Path(config_path))
 
 
+def _comparable_payload(data: dict) -> dict:
+    return {key: value for key, value in data.items()
+            if key not in _META_FIELDS}
+
+
 def publish(config_path: str, actor: str, payload: dict | None = None) -> dict:
     candidate_path = Path(config_path).with_suffix(".candidate.yaml")
     try:
@@ -145,19 +270,38 @@ def publish(config_path: str, actor: str, payload: dict | None = None) -> dict:
                 if not isinstance(payload, dict):
                     raise ValueError("payload 必须是配置对象")
                 data = dict(payload)
-            if data.get("site_id") != _read_yaml(Path(config_path)).get("site_id"):
+            current = _read_yaml(Path(config_path))
+            if data.get("site_id") != current.get("site_id"):
                 raise ValueError("site_id 不能修改")
+            current_version = str(current.get("_current_version", ""))
+            sidecars = _sidecar_state(source_path or config_path)
+            current_bundle = (
+                _read_sidecar_bundle(version_dir(config_path), current_version)
+                if current_version else None)
+            if (current_version
+                    and _comparable_payload(data)
+                    == _comparable_payload(current)
+                    and current_bundle == sidecars):
+                if source_path is not None:
+                    source_path.unlink(missing_ok=True)
+                    _remove_sidecars(source_path)
+                return {
+                    "version": current_version,
+                    "published_at": str(current.get("_published_at", "")),
+                    "published_by": str(current.get("_published_by", actor)),
+                    "idempotent": True,
+                    **_validate_file(Path(config_path)),
+                }
             data.pop("_published_at", None)
             data.pop("_published_by", None)
             data.pop("_current_version", None)
             _atomic_write_text(candidate_path, yaml.safe_dump(
                 data, allow_unicode=True, sort_keys=False,
                 default_flow_style=False))
-            _validate_file(candidate_path)
+            _validate_with_sidecars(candidate_path, sidecars)
             root = version_dir(config_path)
             root.mkdir(parents=True, exist_ok=True)
 
-            current = _read_yaml(Path(config_path))
             version, target = _new_version_path(root)
             now = datetime.now(timezone.utc).astimezone().isoformat(
                 timespec="seconds")
@@ -168,6 +312,7 @@ def publish(config_path: str, actor: str, payload: dict | None = None) -> dict:
             _atomic_write_text(target, yaml.safe_dump(
                 data, allow_unicode=True, sort_keys=False,
                 default_flow_style=False))
+            _write_sidecar_bundle(root, version, sidecars)
 
             versions = _snapshot_versions(root)
             for row in versions:
@@ -192,7 +337,9 @@ def publish(config_path: str, actor: str, payload: dict | None = None) -> dict:
             _atomic_write_text(config_path, yaml.safe_dump(
                 data, allow_unicode=True, sort_keys=False,
                 default_flow_style=False))
+            _apply_sidecar_state(config_path, sidecars)
             Path(config_path).with_suffix(".draft.yaml").unlink(missing_ok=True)
+            _remove_sidecars(Path(config_path).with_suffix(".draft.yaml"))
             _prune_versions(root)
             summary = _validate_file(config_path)
             return {
@@ -216,9 +363,21 @@ def rollback(config_path: str, actor: str, version: str) -> dict:
             if not target.exists():
                 raise ValueError(f"版本不存在: {version}")
             data = _read_yaml(target)
-            if data.get("site_id") != _read_yaml(Path(config_path)).get("site_id"):
-                raise ValueError("site_id 不匹配，禁止回滚")
             current = _read_yaml(Path(config_path))
+            root = version_dir(config_path)
+            target_sidecars = _read_sidecar_bundle(root, version)
+            current_sidecars = _sidecar_state(config_path)
+            if data.get("site_id") != current.get("site_id"):
+                raise ValueError("site_id 不匹配，禁止回滚")
+            if (str(current.get("_current_version", "")) == version
+                    and (target_sidecars is None
+                         or target_sidecars == current_sidecars)):
+                return {
+                    "version": version,
+                    "rollback_by": actor,
+                    "idempotent": True,
+                    **_validate_file(Path(config_path)),
+                }
             backup = Path(config_path).with_suffix(".previous.yaml")
             shutil.copyfile(config_path, backup)
             data["config_version"] = version
@@ -228,9 +387,21 @@ def rollback(config_path: str, actor: str, version: str) -> dict:
             data["_current_version"] = version
             _atomic_write_text(candidate_path, yaml.safe_dump(
                 data, allow_unicode=True, sort_keys=False, default_flow_style=False))
-            _validate_file(candidate_path)
-            _atomic_write_text(config_path, yaml.safe_dump(
-                data, allow_unicode=True, sort_keys=False, default_flow_style=False))
+            _validate_with_sidecars(
+                candidate_path,
+                target_sidecars if target_sidecars is not None
+                else current_sidecars)
+            old_config = Path(config_path).read_bytes()
+            try:
+                _atomic_write_text(config_path, yaml.safe_dump(
+                    data, allow_unicode=True, sort_keys=False,
+                    default_flow_style=False))
+                if target_sidecars is not None:
+                    _apply_sidecar_state(config_path, target_sidecars)
+            except Exception:
+                _atomic_write_bytes(Path(config_path), old_config)
+                _apply_sidecar_state(config_path, current_sidecars)
+                raise
             versions = _snapshot_versions(version_dir(config_path))
             for row in versions:
                 vp = version_dir(config_path) / f"{row['version']}.yaml"
@@ -269,4 +440,8 @@ def _prune_versions(root: Path) -> None:
         if match:
             rows.append((int(match.group(1)), path))
     for _, path in sorted(rows)[:-MAX_VERSIONS]:
+        version = path.stem
         path.unlink(missing_ok=True)
+        _manifest_path(root, version).unlink(missing_ok=True)
+        for suffix in _SIDECAR_SUFFIXES:
+            _bundle_sidecar_path(root, version, suffix).unlink(missing_ok=True)

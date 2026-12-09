@@ -1,21 +1,27 @@
 """本地 Web API：REST + SSE，stdlib 实现（板上零额外依赖）。
 
 路由见 docs/02-接口契约.md。统一响应包 {"ok": ...}。
-当前部署关闭接口鉴权，所有接口默认按管理员权限执行。
+所有受保护接口使用站点 tokens 配置映射到真实角色。
 """
 from __future__ import annotations
 
 import json
+import mimetypes
 import os
 import queue
+import shutil
 import threading
 import tempfile
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlsplit, urlunsplit
 
+from ..config import approvals, imports
 from ..config.sources import MAX_VIDEO_BYTES, safe_video_path
+from ..config.templates import (
+    apply_template, copy_scenario_config, list_templates, template_detail)
 from ..config.versions import (
     get_current_payload, get_draft, list_versions, publish, rollback, save_draft)
 from ..platform.auth import AuthError
@@ -25,7 +31,8 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
 
 def _config_ui_enabled() -> bool:
-    return os.environ.get("K3_CONFIG_UI_ENABLED", "0") in ("1", "true", "yes", "on")
+    return os.environ.get(
+        "K3_CONFIG_UI_ENABLED", "1").lower() in ("1", "true", "yes", "on")
 
 
 def _config_ui_disabled(handler) -> bool:
@@ -45,11 +52,17 @@ class ApiContext:
                  zones_get=None, zones_put=None,
                  sources_get=None, sources_put=None, models_get=None,
                  models_put=None, f03_status=None,
+                 models_reload=None, signal_mode_set=None,
                  f03_manual_crossing=None, f03_takeover=None,
                  f03_thresholds_get=None, f03_thresholds_put=None,
+                 f03_calendar_get=None, f03_calendar_put=None,
+                 replay_start=None, replay_get=None,
                  image_detect=None,
                  config_reload=None, f01_thresholds_get=None,
-                 f01_thresholds_put=None):
+                 f01_thresholds_put=None,
+                 notification_records_get=None,
+                 camera_assets_get=None, camera_assets_put=None,
+                 onvif_discover=None, onvif_probe=None):
         self.site = site
         self.store = store
         self.manager = manager
@@ -71,15 +84,26 @@ class ApiContext:
         self.sources_put = sources_put
         self.models_get = models_get
         self.models_put = models_put
+        self.models_reload = models_reload
+        self.signal_mode_set = signal_mode_set
         self.f03_status = f03_status
         self.f03_manual_crossing = f03_manual_crossing
         self.f03_takeover = f03_takeover
         self.f03_thresholds_get = f03_thresholds_get
         self.f03_thresholds_put = f03_thresholds_put
+        self.f03_calendar_get = f03_calendar_get
+        self.f03_calendar_put = f03_calendar_put
+        self.replay_start = replay_start
+        self.replay_get = replay_get
         self.image_detect = image_detect
         self.config_reload = config_reload
         self.f01_thresholds_get = f01_thresholds_get
         self.f01_thresholds_put = f01_thresholds_put
+        self.notification_records_get = notification_records_get
+        self.camera_assets_get = camera_assets_get
+        self.camera_assets_put = camera_assets_put
+        self.onvif_discover = onvif_discover
+        self.onvif_probe = onvif_probe
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -134,8 +158,13 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             return self.ctx.auth.require(self._token())
         except AuthError as e:
-            self._err("E_UNAUTHORIZED", str(e), 401)
+            self._auth_error(e)
             return None
+
+    def _auth_error(self, exc: AuthError) -> None:
+        forbidden = str(exc) == "forbidden"
+        self._err("E_FORBIDDEN" if forbidden else "E_UNAUTHORIZED",
+                  str(exc), 403 if forbidden else 401)
 
     def _body(self) -> dict:
         n = int(self.headers.get("Content-Length") or 0)
@@ -145,6 +174,211 @@ class _Handler(BaseHTTPRequestHandler):
             return json.loads(self.rfile.read(n).decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             return {}
+
+    def _evidence_path(self, item: dict) -> Path | None:
+        raw_path = item.get("path")
+        if not raw_path:
+            return None
+        try:
+            root = Path(self.ctx.manager.evidence_dir).resolve()
+            path = Path(raw_path).resolve()
+            path.relative_to(root)
+        except (OSError, ValueError):
+            return None
+        return path if path.is_file() else None
+
+    def _disk_evidence(self, event_id: str) -> list[dict]:
+        try:
+            root = Path(self.ctx.manager.evidence_dir).resolve()
+        except (OSError, TypeError):
+            return []
+        if not root.is_dir():
+            return []
+        found = []
+        for path in sorted(root.glob(f"{event_id}.*")):
+            if not path.is_file():
+                continue
+            suffix = path.suffix.lower()
+            if suffix in (".jpg", ".jpeg", ".png", ".bmp", ".ppm"):
+                kind = "snapshot"
+            elif suffix in (".mp4", ".mkv", ".avi", ".mov"):
+                kind = "clip"
+            else:
+                continue
+            tail = path.name[len(event_id) + 1:-len(suffix)]
+            found.append({
+                "stage": tail or "new", "kind": kind, "status": "ready",
+                "path": str(path), "source": "disk",
+            })
+        return found
+
+    def _event_evidence_items(self, event) -> list[dict]:
+        items = list(event.detail.get("evidence", []) or [])
+        keys = {(item.get("stage"), item.get("kind")) for item in items}
+        paths = {
+            str(Path(item["path"]).resolve())
+            for item in items if item.get("path")
+        }
+        for item in self._disk_evidence(event.event_id):
+            key = (item.get("stage"), item.get("kind"))
+            item_path = str(Path(item["path"]).resolve())
+            if key not in keys and item_path not in paths:
+                items.append(item)
+                keys.add(key)
+                paths.add(item_path)
+        return items
+
+    def _event_with_evidence(self, event) -> dict:
+        data = event.to_dict()
+        data.setdefault("detail", {})["evidence"] = (
+            self._event_evidence_items(event))
+        return data
+
+    @staticmethod
+    def _privacy_verified(item: dict | None) -> bool:
+        return bool(item) and item.get("privacy_processed") is True
+
+    @staticmethod
+    def _export_source_uri(value: str) -> str:
+        try:
+            parsed = urlsplit(value)
+            if parsed.scheme.lower() not in ("rtsp", "rtsps", "http", "https"):
+                return value
+            host = parsed.hostname
+            if not host:
+                return ""
+            if ":" in host and not host.startswith("["):
+                host = f"[{host}]"
+            default_ports = {
+                "rtsp": 554, "rtsps": 322, "http": 80, "https": 443}
+            port = parsed.port
+            netloc = host if port == default_ports.get(
+                parsed.scheme.lower()) else (
+                f"{host}:{port}" if port is not None else host)
+            return urlunsplit((
+                parsed.scheme.lower(), netloc, parsed.path, "", ""))
+        except ValueError:
+            return ""
+
+    def _event_evidence(self, event_id: str, qs: dict) -> None:
+        actor = self._require_any_role()
+        if actor is None:
+            return
+        event = self.ctx.store.get(event_id)
+        if event is None:
+            self._err("E_NOT_FOUND", "event_not_found", 404)
+            return
+        stage = qs.get("stage", [""])[0]
+        reason = qs.get("reason", [""])[0].strip()
+        if not reason:
+            self._err(
+                "E_REASON_REQUIRED", "evidence_view_reason_required", 400)
+            return
+        item = next((
+            entry for entry in self._event_evidence_items(event)
+            if entry.get("stage") == stage), None)
+        if item is not None and not self._privacy_verified(item):
+            self._err(
+                "E_PRIVACY_NOT_VERIFIED", "privacy_not_verified", 409)
+            return
+        path = self._evidence_path(item) if item else None
+        if path is None:
+            self._err(
+                "E_EVIDENCE_NOT_FOUND", "evidence_not_found", 404)
+            return
+        self.ctx.audit.log(
+            actor, "evidence_view", event_id=event_id,
+            stage=stage, reason=reason)
+        content_type = (
+            mimetypes.guess_type(path.name)[0] or "application/octet-stream")
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(path.stat().st_size))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        with path.open("rb") as stream:
+            shutil.copyfileobj(stream, self.wfile)
+
+    def _event_export(self, event_id: str, qs: dict) -> None:
+        actor = self._require_any_role()
+        if actor is None:
+            return
+        event = self.ctx.store.get(event_id)
+        if event is None:
+            self._err("E_NOT_FOUND", "event_not_found", 404)
+            return
+        reason = qs.get("reason", [""])[0].strip()
+        if not reason:
+            self._err(
+                "E_REASON_REQUIRED", "evidence_export_reason_required", 400)
+            return
+        evidence_files, evidence_paths = [], []
+        for index, item in enumerate(
+                self._event_evidence_items(event), start=1):
+            if not self._privacy_verified(item):
+                continue
+            path = self._evidence_path(item)
+            if path is None:
+                continue
+            archive_path = f"evidence/{index:02d}_{path.name}"
+            exported = {
+                key: item[key] for key in (
+                    "stage", "kind", "status", "error", "sha256",
+                    "duration_s", "truncated", "start_iso", "end_iso",
+                    "actual_start_iso", "actual_end_iso", "source_uri",
+                    "privacy_processed", "privacy_applied")
+                if key in item
+            }
+            if "source_uri" in exported:
+                exported["source_uri"] = self._export_source_uri(
+                    str(exported["source_uri"]))
+            evidence_files.append(exported | {"filename": archive_path})
+            evidence_paths.append(path)
+        if not evidence_files:
+            self._err(
+                "E_PRIVACY_NOT_VERIFIED", "privacy_not_verified", 409)
+            return
+        event_data = event.to_dict()
+        event_data["evidence_ref"] = ""
+        event_evidence = [
+            evidence for evidence in
+            event_data.get("detail", {}).get("evidence", [])
+            if self._privacy_verified(evidence)
+        ]
+        event_data.setdefault("detail", {})["evidence"] = event_evidence
+        for evidence in event_evidence:
+            evidence.pop("path", None)
+            if "source_uri" in evidence:
+                evidence["source_uri"] = self._export_source_uri(
+                    str(evidence["source_uri"]))
+        metadata = {
+            "event": event_data, "evidence_files": evidence_files,
+            "export_reason": reason,
+        }
+        with tempfile.SpooledTemporaryFile(
+                max_size=10 * 1024 * 1024, mode="w+b") as archive:
+            with zipfile.ZipFile(
+                    archive, "w", compression=zipfile.ZIP_STORED) as bundle:
+                bundle.writestr(
+                    "event_metadata.json",
+                    json.dumps(metadata, ensure_ascii=False, indent=2))
+                for entry, path in zip(evidence_files, evidence_paths):
+                    bundle.write(path, entry["filename"])
+            archive.seek(0, os.SEEK_END)
+            size = archive.tell()
+            archive.seek(0)
+            self.ctx.audit.log(
+                actor, "evidence_export", event_id=event_id,
+                evidence_count=len(evidence_files), reason=reason)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header(
+                "Content-Disposition",
+                f'attachment; filename="event-{event_id}.zip"')
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            shutil.copyfileobj(archive, self.wfile)
 
     # ---------------- 路由 ----------------
 
@@ -255,6 +489,18 @@ class _Handler(BaseHTTPRequestHandler):
             except KeyError as exc:
                 self._err("E_NOT_FOUND", str(exc), 404)
             return
+        if path == "/api/f03/calendar":
+            if self._require_any_role() is None:
+                return
+            if not callable(self.ctx.f03_calendar_get):
+                self._err("E_F03_NOT_READY", "f03_calendar_not_ready", 404)
+                return
+            camera_id = qs.get("camera_id", [""])[0]
+            try:
+                self._ok(self.ctx.f03_calendar_get(camera_id))
+            except KeyError as exc:
+                self._err("E_NOT_FOUND", str(exc), 404)
+            return
         if path == "/api/f03/status":
             if not callable(self.ctx.f03_status):
                 self._err("E_F03_NOT_READY", "f03_not_ready", 404)
@@ -262,6 +508,36 @@ class _Handler(BaseHTTPRequestHandler):
             camera_id = qs.get("camera_id", [""])[0]
             try:
                 self._ok(self.ctx.f03_status(camera_id))
+            except KeyError as exc:
+                self._err("E_NOT_FOUND", str(exc), 404)
+            return
+        if path.startswith("/api/replay/"):
+            if self._require_any_role() is None:
+                return
+            if not callable(self.ctx.replay_get):
+                self._err("E_REPLAY_NOT_READY", "replay_not_ready", 404)
+                return
+            job_id = path[len("/api/replay/"):].strip("/")
+            if not job_id:
+                self._err("E_BAD_REQUEST", "job_id_required", 400)
+                return
+            try:
+                self._ok(self.ctx.replay_get(job_id))
+            except KeyError as exc:
+                self._err("E_NOT_FOUND", str(exc), 404)
+            return
+        if path == "/api/templates":
+            if self._require_any_role() is None:
+                return
+            self._ok(list_templates())
+            return
+        if path.startswith("/api/templates/"):
+            if self._require_any_role() is None:
+                return
+            template_id = unquote(
+                path[len("/api/templates/"):].strip("/"))
+            try:
+                self._ok(template_detail(template_id))
             except KeyError as exc:
                 self._err("E_NOT_FOUND", str(exc), 404)
             return
@@ -290,8 +566,34 @@ class _Handler(BaseHTTPRequestHandler):
             self._ok({
                 "total": total, "page": page, "page_size": page_size,
                 "total_pages": (total + page_size - 1) // page_size,
-                "items": [e.to_dict() for e in items],
+                "items": [self._event_with_evidence(e) for e in items],
             })
+            return
+        if path.startswith("/api/events/") and path.endswith("/evidence"):
+            event_id = path[len("/api/events/"):-len("/evidence")].strip("/")
+            self._event_evidence(event_id, qs)
+            return
+        if path.startswith("/api/events/") and path.endswith("/export"):
+            event_id = path[len("/api/events/"):-len("/export")].strip("/")
+            self._event_export(event_id, qs)
+            return
+        if path.startswith("/api/events/") and path.endswith("/notifications"):
+            if self._require_any_role() is None:
+                return
+            records_get = getattr(self.ctx, "notification_records_get", None)
+            if not callable(records_get):
+                self._err("E_NOT_FOUND", "notification_records_not_ready", 404)
+                return
+            event_id = path[len("/api/events/"):-len("/notifications")].strip("/")
+            if self.ctx.store.get(event_id) is None:
+                self._err("E_NOT_FOUND", "event_not_found", 404)
+                return
+            try:
+                limit = int(qs.get("limit", ["50"])[0])
+            except ValueError:
+                limit = 50
+            self._ok({"event_id": event_id,
+                      "items": records_get(event_id, limit)})
             return
         if path.startswith("/api/events/"):
             if self._require_any_role() is None:
@@ -359,6 +661,21 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._config_get_versions()
             return
+        if path == "/api/config/approvals":
+            if _config_ui_disabled(self):
+                return
+            role = self._config_role("config", "admin")
+            if role is None:
+                return
+            if not self.ctx.config_path:
+                self._err("E_CONFIG_NOT_READY", "config_path_not_available", 404)
+                return
+            data = approvals.list(
+                self.ctx.config_path, qs.get("status", [None])[0])
+            self.ctx.audit.log(
+                role, "config_approvals_view", count=len(data["items"]))
+            self._ok(data)
+            return
         if path == "/api/zones":
             if self._require_any_role() is None:
                 return
@@ -396,6 +713,32 @@ class _Handler(BaseHTTPRequestHandler):
             except KeyError as exc:
                 self._err("E_NOT_FOUND", str(exc), 404)
             return
+        if path == "/api/audit":
+            actor = self._require_any_role()
+            if actor is None:
+                return
+            try:
+                limit = int(qs.get("limit", ["100"])[0])
+            except ValueError:
+                limit = 100
+            limit = max(1, min(limit, 1000))
+            items = self.ctx.audit.tail(limit)
+            self.ctx.audit.log(actor, "audit_view", limit=limit,
+                               count=len(items))
+            self._ok({"items": items})
+            return
+        if path == "/api/audit/export":
+            actor = self._require_any_role()
+            if actor is None:
+                return
+            try:
+                with open(self.ctx.audit.path, "rb") as stream:
+                    data = stream.read()
+            except OSError:
+                data = b""
+            self.ctx.audit.log(actor, "audit_export", bytes=len(data))
+            self._send_bytes(data, "application/x-ndjson")
+            return
         if path == "/api/sources":
             try:
                 self.ctx.auth.require(self._token(), "admin", "config")
@@ -411,6 +754,34 @@ class _Handler(BaseHTTPRequestHandler):
             except KeyError as exc:
                 self._err("E_NOT_FOUND", str(exc), 404)
             return
+        if path == "/api/cameras":
+            if self._require_any_role() is None:
+                return
+            if not callable(self.ctx.camera_assets_get):
+                self._err("E_CAMERAS_NOT_READY", "cameras_not_ready", 404)
+                return
+            camera_id = qs.get("camera_id", [""])[0]
+            try:
+                self._ok(self.ctx.camera_assets_get(camera_id))
+            except KeyError as exc:
+                self._err("E_NOT_FOUND", str(exc), 404)
+            return
+        if path == "/api/onvif/discover":
+            try:
+                self.ctx.auth.require(self._token(), "admin", "config")
+            except AuthError as exc:
+                self._err("E_UNAUTHORIZED", str(exc), 401)
+                return
+            if not callable(self.ctx.onvif_discover):
+                self._err("E_ONVIF_NOT_READY", "onvif_not_ready", 404)
+                return
+            try:
+                self._ok(self.ctx.onvif_discover(
+                    float(qs.get("timeout_s", ["2"])[0]),
+                    qs.get("interface", ["0.0.0.0"])[0]))
+            except (OSError, ValueError) as exc:
+                self._err("E_ONVIF_DISCOVERY", str(exc), 400)
+            return
         if path == "/api/stream":
             if self._require_any_role() is None:
                 return
@@ -420,6 +791,26 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_PUT(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        if path == "/api/cameras":
+            try:
+                self.ctx.auth.require(self._token(), "admin", "config")
+            except AuthError as exc:
+                self._err("E_UNAUTHORIZED", str(exc), 401)
+                return
+            if not callable(self.ctx.camera_assets_put):
+                self._err("E_CAMERAS_NOT_READY", "cameras_not_ready", 404)
+                return
+            camera_id = parse_qs(
+                urlparse(self.path).query).get("camera_id", [""])[0]
+            body = self._body()
+            try:
+                self._ok(self.ctx.camera_assets_put(
+                    camera_id, body.get("asset", body)))
+            except KeyError as exc:
+                self._err("E_NOT_FOUND", str(exc), 404)
+            except ValueError as exc:
+                self._err("E_BAD_CAMERA", str(exc), 400)
+            return
         if path == "/api/config/draft":
             if _config_ui_disabled(self):
                 return
@@ -428,9 +819,12 @@ class _Handler(BaseHTTPRequestHandler):
         if path == "/api/models":
             self._put_model()
             return
+        if path == "/api/signal/mode":
+            self._put_signal_mode()
+            return
         if path not in (
                 "/api/zones", "/api/sources", "/api/thresholds",
-                "/api/f03/thresholds"):
+                "/api/f03/thresholds", "/api/f03/calendar"):
             self._err("E_NOT_FOUND", "route_not_found", 404)
             return
         try:
@@ -442,7 +836,9 @@ class _Handler(BaseHTTPRequestHandler):
         camera_id = qs.get("camera_id", [""])[0]
         scenario = qs.get("scenario", [""])[0]
         if not camera_id or (
-                path not in ("/api/thresholds", "/api/f03/thresholds")
+                path not in (
+                    "/api/thresholds", "/api/f03/thresholds",
+                    "/api/f03/calendar")
                 and not scenario):
             self._err("E_BAD_REQUEST", "camera_id_and_scenario_required", 400)
             return
@@ -483,6 +879,23 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._ok(data)
             return
+        if path == "/api/f03/calendar":
+            if not callable(self.ctx.f03_calendar_put):
+                self._err("E_F03_NOT_READY", "f03_calendar_not_ready", 404)
+                return
+            try:
+                data = self.ctx.f03_calendar_put(camera_id, body)
+            except KeyError as exc:
+                self._err("E_NOT_FOUND", str(exc), 404)
+                return
+            except ValueError as exc:
+                self._err("E_BAD_CALENDAR", str(exc), 400)
+                return
+            except OSError as exc:
+                self._err("E_CONFIG_WRITE", str(exc), 500)
+                return
+            self._ok(data)
+            return
         if path == "/api/zones":
             if not callable(self.ctx.zones_put):
                 self._err("E_ZONES_NOT_READY", "zones_not_ready", 404)
@@ -517,6 +930,25 @@ class _Handler(BaseHTTPRequestHandler):
             return
         self._ok(data)
 
+    def _put_signal_mode(self) -> None:
+        try:
+            role = self.ctx.auth.require(self._token(), "admin", "config")
+        except AuthError as exc:
+            self._err("E_UNAUTHORIZED", str(exc), 401)
+            return
+        if not callable(self.ctx.signal_mode_set):
+            self._err("E_SIGNAL_NOT_READY", "signal_not_ready", 404)
+            return
+        body = self._body()
+        try:
+            data = self.ctx.signal_mode_set(
+                str(body.get("mode", "")),
+                actor=role, reason=str(body.get("reason", "")))
+        except ValueError as exc:
+            self._err("E_BAD_SIGNAL_MODE", str(exc), 400)
+            return
+        self._ok(data)
+
     def _put_model(self) -> None:
         try:
             self.ctx.auth.require(self._token(), "admin", "config")
@@ -544,6 +976,92 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path
+        if path == "/api/onvif/probe":
+            try:
+                self.ctx.auth.require(self._token(), "admin", "config")
+            except AuthError as exc:
+                self._err("E_UNAUTHORIZED", str(exc), 401)
+                return
+            if not callable(self.ctx.onvif_probe):
+                self._err("E_ONVIF_NOT_READY", "onvif_not_ready", 404)
+                return
+            body = self._body()
+            try:
+                self._ok(self.ctx.onvif_probe(
+                    str(body.get("endpoint", "")),
+                    str(body.get("username", "")),
+                    str(body.get("password", ""))))
+            except (OSError, ValueError, RuntimeError) as exc:
+                self._err("E_ONVIF_PROBE", str(exc), 400)
+            return
+        if path == "/api/replay/run":
+            try:
+                self.ctx.auth.require(self._token(), "admin", "config")
+            except AuthError as exc:
+                self._err("E_UNAUTHORIZED", str(exc), 401)
+                return
+            if not callable(self.ctx.replay_start):
+                self._err("E_REPLAY_NOT_READY", "replay_not_ready", 404)
+                return
+            try:
+                self._send_json({
+                    "ok": True,
+                    "data": self.ctx.replay_start(self._body()),
+                }, 202)
+            except ValueError as exc:
+                self._err("E_BAD_REPLAY", str(exc), 400)
+            return
+        if (path.startswith("/api/templates/")
+                and path.endswith("/apply")):
+            try:
+                actor = self.ctx.auth.require(
+                    self._token(), "admin", "config")
+            except AuthError as exc:
+                self._err("E_UNAUTHORIZED", str(exc), 401)
+                return
+            template_id = unquote(
+                path[len("/api/templates/"):-len("/apply")].strip("/"))
+            body = self._body()
+            camera_id = str(body.get("camera_id", "")).strip()
+            if not camera_id:
+                self._err("E_BAD_REQUEST", "camera_id_required", 400)
+                return
+            try:
+                data = apply_template(
+                    self.ctx.config_path, actor, template_id, camera_id)
+            except KeyError as exc:
+                self._err("E_NOT_FOUND", str(exc), 404)
+                return
+            except (ValueError, OSError, TypeError) as exc:
+                self._err("E_TEMPLATE_APPLY", str(exc), 400)
+                return
+            self.ctx.audit.log(
+                actor, "template_apply", template_id=template_id,
+                camera_id=camera_id, published=False)
+            self._ok(data)
+            return
+        if path == "/api/reload":
+            try:
+                self.ctx.auth.require(self._token(), "admin", "config")
+            except AuthError as e:
+                self._err("E_UNAUTHORIZED", str(e), 401)
+                return
+            if not callable(self.ctx.models_reload):
+                self._err("E_MODELS_NOT_READY", "models_not_ready", 404)
+                return
+            try:
+                data = self.ctx.models_reload(self._body())
+            except KeyError as exc:
+                self._err("E_NOT_FOUND", str(exc), 404)
+                return
+            except ValueError as exc:
+                self._err("E_BAD_MODEL", str(exc), 400)
+                return
+            except (OSError, RuntimeError) as exc:
+                self._err("E_MODEL_SWITCH", str(exc), 500)
+                return
+            self._ok(data)
+            return
         if path == "/api/detect/image":
             self._detect_image()
             return
@@ -580,6 +1098,11 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             self._config_action(path.rsplit("/", 1)[-1])
             return
+        if path.startswith("/api/config/"):
+            if _config_ui_disabled(self):
+                return
+            if self._config_workflow(path):
+                return
         if path == "/api/sources/upload":
             self._upload_video()
             return
@@ -593,7 +1116,7 @@ class _Handler(BaseHTTPRequestHandler):
             body = self._body()
             try:
                 ev = self.ctx.manager.ack(event_id, by=body.get("by") or role,
-                                          note=body.get("note", ""))
+                                          note=body.get("note", ""), result=body.get("result") or "ack")
             except KeyError:
                 self._err("E_NOT_FOUND", "event_not_found", 404)
                 return
@@ -674,8 +1197,95 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             return self.ctx.auth.require(self._token(), "admin", "config")
         except AuthError as e:
-            self._err("E_UNAUTHORIZED", str(e), 401)
+            self._auth_error(e)
             return None
+
+    def _config_role(self, *roles: str) -> str | None:
+        try:
+            return self.ctx.auth.require(self._token(), *roles)
+        except AuthError as exc:
+            self._auth_error(exc)
+            return None
+
+    def _config_workflow(self, path: str) -> bool:
+        routes = {
+            "/api/config/import/preview": ("config", "admin"),
+            "/api/config/import/apply": ("config", "admin"),
+            "/api/config/copy": ("config", "admin"),
+            "/api/config/approval/submit": ("config", "admin"),
+        }
+        approval_action = None
+        approval_id = ""
+        if path.startswith("/api/config/approval/"):
+            tail = path[len("/api/config/approval/"):].strip("/").split("/")
+            if len(tail) == 2 and tail[1] in ("approve", "reject"):
+                approval_id, approval_action = tail
+        if path not in routes and approval_action is None:
+            return False
+        role = self._config_role(
+            *(("admin",) if approval_action else routes[path]))
+        if role is None:
+            return True
+        if not self.ctx.config_path:
+            self._err("E_CONFIG_NOT_READY", "config_path_not_available", 404)
+            return True
+        body = self._body()
+        operation = path.rsplit("/", 1)[-1]
+        try:
+            if path == "/api/config/import/preview":
+                if not isinstance(body.get("payload"), dict):
+                    raise ValueError("payload_required")
+                mapping = body.get("camera_mapping")
+                if mapping is not None and not isinstance(mapping, dict):
+                    raise ValueError("camera_mapping_must_be_object")
+                data = imports.preview(
+                    self.ctx.config_path, body["payload"], mapping)
+            elif path == "/api/config/import/apply":
+                preview_id = str(body.get("preview_id", "")).strip()
+                if not preview_id:
+                    raise ValueError("preview_id_required")
+                data = imports.apply(self.ctx.config_path, role, preview_id)
+            elif path == "/api/config/copy":
+                required = ("scenario", "source_camera_id", "target_camera_id")
+                if any(not str(body.get(key, "")).strip() for key in required):
+                    raise ValueError("scenario_source_target_required")
+                data = copy_scenario_config(
+                    self.ctx.config_path, role, str(body["scenario"]),
+                    str(body["source_camera_id"]),
+                    str(body["target_camera_id"]),
+                    bool(body.get("include_calendar", False)))
+            elif path == "/api/config/approval/submit":
+                data = approvals.submit(self.ctx.config_path, role)
+            elif approval_action == "approve":
+                data = approvals.approve(
+                    self.ctx.config_path, approval_id, role, role)
+            else:
+                data = approvals.reject(
+                    self.ctx.config_path, approval_id, role, role,
+                    str(body.get("reason", "")))
+        except PermissionError as exc:
+            self.ctx.audit.log(
+                role, f"config_{operation}_failed", error=str(exc))
+            self._err("E_FORBIDDEN", str(exc), 403)
+            return True
+        except (ValueError, OSError, TypeError) as exc:
+            message = str(exc)
+            conflict = any(word in message for word in (
+                "not_pending", "not_approved", "changed_since",
+                "approval_not_found", "not_found_or_expired",
+                "hash_mismatch"))
+            self.ctx.audit.log(
+                role, f"config_{operation}_failed", error=message)
+            self._err("E_CONFIG_CONFLICT" if conflict else "E_BAD_REQUEST",
+                      message, 409 if conflict else 400)
+            return True
+        self.ctx.audit.log(role, f"config_{operation}", **{
+            key: data[key] for key in (
+                "preview_id", "approval_id", "scenario",
+                "source_camera_id", "target_camera_id", "status")
+            if isinstance(data, dict) and key in data})
+        self._ok(data)
+        return True
 
     def _config_get_draft(self) -> None:
         if _config_ui_disabled(self):
@@ -717,14 +1327,21 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             data = save_draft(self.ctx.config_path, role, payload)
         except (ValueError, OSError, TypeError) as exc:
+            self.ctx.audit.log(
+                role, "config_draft_failed",
+                config_path=self.ctx.config_path, error=str(exc))
             self._err("E_CONFIG_DRAFT", str(exc), 400)
             return
+        self.ctx.audit.log(
+            role, "config_draft",
+            config_path=self.ctx.config_path,
+            draft_version=data.get("version") if isinstance(data, dict) else "")
         self._ok(data)
 
     def _config_action(self, action: str) -> None:
         if _config_ui_disabled(self):
             return
-        role = self._config_write_guard()
+        role = self._config_role("admin")
         if role is None:
             return
         if not self.ctx.config_path:
@@ -733,21 +1350,32 @@ class _Handler(BaseHTTPRequestHandler):
         body = self._body()
         try:
             if action == "publish":
-                payload = body.get("payload")
-                data = publish(
-                    self.ctx.config_path, role,
-                    payload if isinstance(payload, dict) else None)
-                if self.ctx.config_reload:
+                approval_id = str(body.get("approval_id", "")).strip()
+                if not approval_id:
+                    raise ValueError("approval_id_required")
+                approval = approvals.consume(
+                    self.ctx.config_path, approval_id, role)
+                data = publish(self.ctx.config_path, role)
+                data["approval_id"] = approval["approval_id"]
+                if self.ctx.config_reload and not data.get("idempotent"):
                     self.ctx.config_reload(role)
             else:
                 version = str(body.get("version", ""))
                 if not version:
                     raise ValueError("version_required")
                 data = rollback(self.ctx.config_path, role, version)
-                if self.ctx.config_reload:
+                if self.ctx.config_reload and not data.get("idempotent"):
                     self.ctx.config_reload(role)
         except (ValueError, OSError, TypeError) as exc:
-            self._err("E_CONFIG_ACTION", str(exc), 400)
+            message = str(exc)
+            conflict = action == "publish" and any(
+                word in message for word in (
+                    "not_approved", "changed_since", "approval_not_found"))
+            self.ctx.audit.log(
+                role, f"config_{action}_failed",
+                config_path=self.ctx.config_path, error=message)
+            self._err("E_CONFIG_CONFLICT" if conflict else "E_CONFIG_ACTION",
+                      message, 409 if conflict else 400)
             return
         self.ctx.audit.log(role, f"config_{action}",
                        config_path=self.ctx.config_path, **data)

@@ -26,6 +26,11 @@ class CameraCfg:
     height: int = 360
     fps: int = 10
     scene: str = ""                      # synthetic 场景脚本名
+    device_id: str = ""
+    inference_stream: dict = field(default_factory=dict)
+    record_stream: dict = field(default_factory=dict)
+    credential_ref: str = ""
+    asset: dict = field(default_factory=dict)
 
 
 @dataclass

@@ -19,18 +19,33 @@ import numpy as np
 from .api import ApiContext, ApiServer
 from .api.preview import PreviewStore
 from .config.models import SiteCfg, ZoneCfg
+from .config.cameras import CameraRegistry
+from .config.credentials import (
+    CredentialStore, credential_store_path, resolve_runtime_uri, resolve_uri,
+    stable_credential_ref)
 from .config.model_overrides import (
     normalize_detector, normalize_pose, save_model_override, save_pose_override)
+from .config.roles import (
+    detector_role, role_model_file, role_runtime_path, resolve_model_file,
+    service_roles)
 from .config.sources import normalize_source, save_source_override
 from .config.thresholds import save_threshold_override
 from .config.versions import load_for_hot_reload
 from .config.zones import normalize_zones, save_zone_override
-from .domain import Frame, ObjClass, SignalRequest, iso_from_ts
-from .events import ClipBuffer, ClipRecorder, EventManager, EventStore, VlmReviewer
+from .domain import (
+    Frame, ObjClass, PoseObservation, Severity, SignalRequest, iso_from_ts)
+from .events import (
+    ClipBuffer, ClipRecorder, EventManager, EventStore, VlmReviewer,
+    cleanup_evidence)
+from .events.main_stream import DualStreamClipRecorder
+from .events.privacy import protect_privacy
 from .ingestion.base import FrameSource
 from .ingestion.disconnected import DisconnectedSource
+from .ingestion.quality import VideoQualityMonitor
 from .ingestion.synthetic import SyntheticSource
+from .ingestion.stream_clock import StreamClockAligner
 from .notify import Outbox
+from .onvif import OnvifClient, discover as discover_onvif
 from .perception.detector import BlobDetector, Detector
 from .perception.overlay import annotate_detections
 from .perception.tracker import CentroidTracker
@@ -38,6 +53,7 @@ from .platform import AuditLog, Auth, HealthMonitor, TimeAuthority
 from .rules.engine import RuleHit
 from .rules.geometry import box_polygon_overlap_ratio
 from .rules.scenarios import build_rule
+from .replay import ReplayJobs
 from .signal_link import SignalGate
 
 _DETECTION_LABELS = {
@@ -88,7 +104,8 @@ class FreezeDetector:
         return self.frozen
 
 
-def _build_source(cam_cfg, loop: bool) -> FrameSource:
+def _build_source(cam_cfg, loop: bool,
+                  credential_store: CredentialStore | None = None) -> FrameSource:
     if cam_cfg.source == "none":
         return DisconnectedSource(
             cam_cfg.camera_id, width=cam_cfg.width,
@@ -103,16 +120,32 @@ def _build_source(cam_cfg, loop: bool) -> FrameSource:
                                 width=cam_cfg.width, height=cam_cfg.height,
                                 fps=cam_cfg.fps, loop=loop)
     from .ingestion.rtsp import RtspSource
-    uri = os.environ.get("K3_RTSP_URL") or cam_cfg.uri
+    inference = dict(cam_cfg.inference_stream or {})
+    uri = str(inference.get("uri") or cam_cfg.uri)
+    credential_ref = str(
+        inference.get("credential_ref") or cam_cfg.credential_ref)
+    if credential_store is not None:
+        uri = resolve_uri(uri, credential_ref, credential_store)
+    else:
+        uri = resolve_runtime_uri(cam_cfg.camera_id, uri)
+    uri = os.environ.get("K3_RTSP_URL") or uri
     return RtspSource(cam_cfg.camera_id, uri,
-                      width=cam_cfg.width, height=cam_cfg.height, fps=cam_cfg.fps)
+                      width=int(inference.get("width", cam_cfg.width)),
+                      height=int(inference.get("height", cam_cfg.height)),
+                      fps=float(inference.get("fps", cam_cfg.fps)))
 
 
 def build_detector(site: SiteCfg) -> Detector:
     """按配置构建检测器：默认合成演示，onnx 时加载板端量化模型。"""
     m = dict(site.models.get("detector", {}) or {})
     backend = str(m.get("backend", "blob")).lower()
-    path = str(m.get("path", ""))
+    role = detector_role(site)
+    role_path = role_model_file(role)
+    path = role_path or str(m.get("path", ""))
+    if role_path:
+        m["path"] = role_path
+        m["role"] = role
+        site.models["detector"] = m
     if backend in ("onnx", "auto") and path and os.path.exists(path):
         try:
             from .perception.onnx_yolo import OnnxYoloDetector
@@ -124,6 +157,17 @@ def build_detector(site: SiteCfg) -> Detector:
             if backend == "onnx":
                 raise
     return BlobDetector()
+
+
+def build_pose_estimator(site: SiteCfg):
+    config = dict(site.models.get("pose", {}) or {})
+    path = str(config.get("path", "") or "")
+    if not path or not os.path.isfile(path):
+        return None
+    from .perception.rtmpose import RtmPoseEstimator
+    return RtmPoseEstimator(
+        path, threads=int(config.get("threads", 8)),
+        crop_margin=float(config.get("crop_margin", 1.25)))
 
 
 def _freeze_detector(site: SiteCfg, camera_id: str) -> FreezeDetector:
@@ -145,8 +189,19 @@ class EdgeApp:
                  source_factory=None, time_authority=None):
         self.site = site
         self.data_dir = data_dir
+        evidence_cfg = dict(getattr(site, "evidence", {}) or {})
+        self.retention_days = float(evidence_cfg.get("retention_days", 30.0))
+        self._last_evidence_cleanup = time.monotonic()
         self.config_path = config_path
+        self.replays = ReplayJobs(config_path)
         os.makedirs(data_dir, exist_ok=True)
+        credential_path = (
+            credential_store_path(config_path)
+            if config_path else Path(data_dir) / "credentials.json")
+        self.credentials = CredentialStore(credential_path)
+        self.camera_registry = CameraRegistry(
+            Path(config_path).with_suffix(".cameras.json")
+            if config_path else Path(data_dir) / "cameras.json")
 
         # 平台底座
         self.audit = AuditLog(os.path.join(data_dir, "audit.jsonl"))
@@ -191,11 +246,37 @@ class EdgeApp:
         self.clips = ClipBuffer(
             window_s=clip_pre + clip_post + 2.0,
             max_frames=int((clip_pre + clip_post + 2.0) * max_fps) + 8)
-        self.clip_recorder = ClipRecorder(self.clips,
-                                          os.path.join(data_dir, "evidence"),
-                                          pre_s=clip_pre, post_s=clip_post,
-                                          enabled=bool(clip_cfg.get(
-                                              "enabled", True)))
+        fallback_clip_recorder = ClipRecorder(
+            self.clips, os.path.join(data_dir, "evidence"),
+            pre_s=clip_pre, post_s=clip_post,
+            enabled=bool(clip_cfg.get("enabled", True)))
+        self.clip_recorder = DualStreamClipRecorder(
+            os.path.join(data_dir, "evidence"),
+            fallback=fallback_clip_recorder,
+            pre_s=clip_pre, post_s=clip_post, privacy_evidence=True)
+        self.stream_clocks: dict[str, StreamClockAligner] = {}
+        self.quality_monitors: dict[str, VideoQualityMonitor] = {}
+        for camera in site.cameras:
+            self.stream_clocks[camera.camera_id] = StreamClockAligner(
+                limit_ms=float(clip_cfg.get("stream_offset_limit_ms", 500.0)))
+            self.quality_monitors[camera.camera_id] = VideoQualityMonitor(
+                enter_frames=int(clip_cfg.get("quality_enter_frames", 3)),
+                exit_frames=int(clip_cfg.get("quality_exit_frames", 3)))
+            record = dict(camera.record_stream or {})
+            if camera.source != "rtsp" or not record.get("uri"):
+                continue
+            ref = str(record.get("credential_ref") or camera.credential_ref)
+            record_uri = resolve_uri(
+                str(record["uri"]), ref, self.credentials)
+            status = self.clip_recorder.add_camera(
+                camera.camera_id, record_uri,
+                os.path.join(data_dir, "recordings"),
+                self.stream_clocks[camera.camera_id],
+                segment_s=float(clip_cfg.get("segment_s", 2.0)))
+            self.audit.log(
+                "video", "main_stream_recorder_start",
+                camera=camera.camera_id, ok=bool(status.get("ok")),
+                reason=status.get("reason", ""))
         vlm_cfg = dict(getattr(site, "models", {}).get("vlm", {}) or {})
         self.vlm = VlmReviewer(
             self.store, os.path.join(data_dir, "evidence"),
@@ -217,6 +298,22 @@ class EdgeApp:
 
         # 感知与规则：一路摄像机一条流水线
         self.detector: Detector = detector or build_detector(site)
+        if "cv-pose" in service_roles(site):
+            pose_file = role_model_file("cv-pose")
+            if pose_file:
+                pose_cfg = self.site.models.setdefault("pose", {})
+                pose_cfg["path"] = pose_file
+                pose_cfg["role"] = "cv-pose"
+                pose_cfg["runtime_path"] = role_runtime_path("cv-pose")
+        self.pose_estimator = None
+        self._pose_load_error = ""
+        try:
+            self.pose_estimator = build_pose_estimator(site)
+        except Exception as exc:
+            self._pose_load_error = f"{type(exc).__name__}: {exc}"
+            self.audit.log(
+                "models", "pose_model_load_failed",
+                error=self._pose_load_error)
         self._det_stats: dict[str, dict] = {}
         self._process_error_audit: dict[str, float] = {}
         self._latest_detections: dict[str, dict] = {}
@@ -227,7 +324,8 @@ class EdgeApp:
         self._pipes = []
         self.loop = loop
         self._source_factory = source_factory or (
-            lambda camera: _build_source(camera, loop))
+            lambda camera: _build_source(
+                camera, loop, credential_store=self.credentials))
         factory = self._source_factory
         for cam in site.cameras:
             camera_scenarios = [
@@ -240,12 +338,12 @@ class EdgeApp:
                 "tracker": _build_tracker(cam, camera_scenarios),
                 "rules": rules,
                 "freeze_detector": _freeze_detector(site, cam.camera_id),
+                "quality_monitor": self.quality_monitors[cam.camera_id],
+                "stream_clock": self.stream_clocks[cam.camera_id],
+                "_pose_cache": {},
+                "_pose_last_sample": {},
+                "_pose_sample_count": {},
             }
-            if hasattr(source, "set_frame_sink"):
-                source.set_frame_sink(
-                    lambda data, width, height, cid=cam.camera_id:
-                    self.preview.submit_raw(cid, data, width, height))
-                pipe["live_preview"] = True
             self._pipes.append(pipe)
 
     # ---------------- 组装细节 ----------------
@@ -255,6 +353,8 @@ class EdgeApp:
         self.outbox.flush()
 
     def health_snapshot(self) -> dict:
+        for pipe in self._pipes:
+            self.health.update_source(pipe["source"].status())
         snapshot = self.health.snapshot(
             signal_info=self.gate.readback(),
             counts={"events_open": self.store.count_open(),
@@ -293,6 +393,11 @@ class EdgeApp:
                 "inference_error": "",
                 "detector_model": self.detector.model_version,
                 "frozen": bool(pipe.get("_frozen", False)),
+                "quality": pipe.get("_quality", {}),
+                "stream_alignment": (
+                    pipe["stream_clock"].snapshot()
+                    if pipe.get("stream_clock") else {}),
+                "record_stream": self.clip_recorder.status(camera_id),
                 "overlap_groups": groups,
                 "overlap_hint": "画面区域重叠，人数可能重复" if groups else "",
             })
@@ -515,8 +620,18 @@ class EdgeApp:
             "path": path,
             "exists": exists,
             "size": size,
-            "input_size": int(configured.get("input_size", 640)),
+            "input_size": "192x256",
+            "input_width": 192,
+            "input_height": 256,
             "conf": float(configured.get("conf", 0.5)),
+            "loaded": self.pose_estimator is not None,
+            "model_version": (
+                self.pose_estimator.model_version
+                if self.pose_estimator is not None else ""),
+            "execution_provider": (
+                self.pose_estimator.execution_provider
+                if self.pose_estimator is not None else ""),
+            "load_error": self._pose_load_error,
         }
 
     def update_pose_model(self, camera_id: str, raw: dict) -> dict:
@@ -528,16 +643,89 @@ class EdgeApp:
         model_path = Path(clean["path"])
         if not model_path.is_file():
             raise ValueError(f"姿势模型文件不存在: {model_path}")
+        from .perception.rtmpose import RtmPoseEstimator
+        new_estimator = RtmPoseEstimator(
+            clean["path"], threads=clean["threads"],
+            crop_margin=clean["crop_margin"])
         persist = raw.get("persist", True)
         if persist and self.config_path:
             save_pose_override(self.config_path, self.site.site_id, clean)
         with self._model_lock:
             self.site.models.setdefault("pose", {}).update(clean)
+            self.pose_estimator = new_estimator
+            self._pose_load_error = ""
         self.audit.log(
             "api", "pose_model_switch", camera_id=camera.camera_id,
-            model_path=clean["path"], input_size=clean["input_size"],
+            model_path=clean["path"], input_size="192x256",
             conf=clean["conf"], persisted=bool(persist and self.config_path))
         return self.pose_model_for_camera(camera.camera_id)
+
+    def models_reload(self, raw: dict) -> dict:
+        """OpenStore 热加载：按 role 用新 runtimePath 重建内存模型。"""
+        if not isinstance(raw, dict):
+            raise ValueError("reload 请求体必须是对象")
+        role = str(raw.get("role", "") or "").strip()
+        if not role:
+            raise ValueError("role 不能为空")
+        roles = service_roles(self.site)
+        if role not in roles:
+            raise ValueError(f"本服务不处理 role: {role}")
+        runtime_path = str(raw.get("runtimePath", "") or "").strip()
+        if not runtime_path:
+            runtime_path = role_runtime_path(role)
+        model_file = resolve_model_file(runtime_path)
+        if not model_file:
+            raise ValueError(
+                f"role {role} 模型不可用: {runtime_path or 'current-roles.json 未配置'}")
+        if role in ("cv-yolo", "cv-counts"):
+            configured = dict(self.site.models.get("detector", {}) or {})
+            from .perception.onnx_yolo import OnnxYoloDetector
+            new_detector = OnnxYoloDetector(
+                model_file, input_size=int(configured.get("input_size", 640)),
+                conf=float(configured.get("conf", 0.25)),
+                iou=float(configured.get("iou", 0.45)),
+                threads=int(configured.get("threads", 8)))
+            with self._model_lock:
+                self.detector = new_detector
+                detector_cfg = self.site.models.setdefault("detector", {})
+                detector_cfg["path"] = model_file
+                detector_cfg["runtime_path"] = runtime_path
+                detector_cfg["role"] = role
+            self.audit.log(
+                "api", "model_reload", role=role, runtime_path=runtime_path,
+                model_path=model_file,
+                model_version=new_detector.model_version)
+        else:  # cv-pose
+            configured = dict(self.site.models.get("pose", {}) or {})
+            from .perception.rtmpose import RtmPoseEstimator
+            new_pose = RtmPoseEstimator(
+                model_file, threads=int(configured.get("threads", 8)),
+                crop_margin=float(configured.get("crop_margin", 1.25)))
+            with self._model_lock:
+                pose_cfg = self.site.models.setdefault("pose", {})
+                pose_cfg["path"] = model_file
+                pose_cfg["runtime_path"] = runtime_path
+                pose_cfg["role"] = role
+                self.pose_estimator = new_pose
+                self._pose_load_error = ""
+            self.audit.log(
+                "api", "pose_model_reload", role=role,
+                runtime_path=runtime_path, model_path=model_file)
+        configured = dict(self.site.models.get("detector", {}) or {})
+        return {
+            "roles": roles,
+            "reloaded": {
+                "role": role,
+                "runtimePath": runtime_path,
+                "modelPath": model_file,
+            },
+            "detector": {
+                "path": configured.get("path", ""),
+                "model_version": self.detector.model_version,
+                "execution_provider": getattr(
+                    self.detector, "execution_provider", "CPU"),
+            },
+        }
 
     def update_model(self, camera_id: str, raw: dict) -> dict:
         camera = self.site.camera(camera_id) if camera_id else (
@@ -724,6 +912,21 @@ class EdgeApp:
             str(scenario.params.get("junction_id", "")) or None)
         return status
 
+    def set_signal_mode(self, mode: str, actor: str = "system",
+                        reason: str = "") -> dict:
+        mode = str(mode or "").strip()
+        previous = self.gate.mode
+        self.gate.set_mode(mode)
+        self.site.signal["mode"] = mode
+        self.audit.log(
+            actor, "signal_authorization",
+            previous_mode=previous, mode=mode, reason=reason)
+        return {
+            "previous_mode": previous,
+            "mode": mode,
+            "readback": self.gate.readback(),
+        }
+
     def api_context(self, config_path: str = "") -> ApiContext:
         return ApiContext(site=self.site, store=self.store, manager=self.manager,
                           gate=self.gate, auth=self.auth, audit=self.audit,
@@ -740,14 +943,23 @@ class EdgeApp:
                           zones_put=self.update_zones,
                           sources_get=self.sources_for_camera,
                           sources_put=self.update_source,
+                          camera_assets_get=self.camera_assets,
+                          camera_assets_put=self.update_camera_asset,
+                          onvif_discover=self.onvif_discover,
+                          onvif_probe=self.onvif_probe,
                           models_get=self.models_for_camera,
                           models_put=self.update_model,
+                          models_reload=self.models_reload,
+                          signal_mode_set=self.set_signal_mode,
                           pose_model_get=self.pose_model_for_camera,
                           pose_model_put=self.update_pose_model,
                           f03_status=self.f03_status,
                           f03_manual_crossing=self.f03_manual_crossing,
                           f03_takeover=self.f03_takeover,
+                          replay_start=self.replays.submit,
+                          replay_get=self.replays.get,
                           image_detect=self.detect_image_bytes,
+                          notification_records_get=self.outbox.records_for_event,
                           f01_thresholds_get=self.f01_thresholds_for_camera,
                           f01_thresholds_put=self.update_f01_thresholds,
                           config_reload=self.reload_config if config_path else None)
@@ -1000,12 +1212,23 @@ class EdgeApp:
                  if item.camera_id == camera.camera_id), None)
             rows.append({
                 "camera_id": camera.camera_id,
+                "device_id": camera.device_id or camera.camera_id,
                 "scenario": scenario.scenario if scenario else "",
                 "source": camera.source,
                 "uri": camera.uri,
                 "width": camera.width,
                 "height": camera.height,
                 "fps": camera.fps,
+                "credential": self.credentials.public(
+                    camera.credential_ref),
+                "inference_stream": dict(camera.inference_stream or {
+                    "uri": camera.uri, "width": camera.width,
+                    "height": camera.height, "fps": camera.fps}),
+                "record_stream": dict(camera.record_stream or {}),
+                "asset": (
+                    self.camera_registry.get(camera.camera_id)
+                    or dict(camera.asset or {})),
+                "runtime": self.clip_recorder.status(camera.camera_id),
             })
         return {"site_id": self.site.site_id, "sources": rows}
 
@@ -1020,7 +1243,24 @@ class EdgeApp:
             raise KeyError(f"camera_not_found: {camera_id}")
         if scenario is None:
             raise KeyError(f"scenario_not_found: {scenario_name}")
-        clean = normalize_source(raw_source)
+        if not isinstance(raw_source, dict):
+            raise ValueError("source 必须是对象")
+        payload = dict(raw_source)
+        username = str(payload.pop("username", ""))
+        password = str(payload.pop("password", ""))
+        credential_ref = str(
+            payload.get("credential_ref") or camera.credential_ref or
+            stable_credential_ref(camera_id))
+        if username:
+            self.credentials.set(
+                credential_ref, username, password,
+                preserve_empty_password=True)
+            payload["credential_ref"] = credential_ref
+            for name in ("inference_stream", "record_stream"):
+                if isinstance(payload.get(name), dict):
+                    payload[name] = dict(payload[name])
+                    payload[name].setdefault("credential_ref", credential_ref)
+        clean = normalize_source(payload)
         if not self.config_path:
             raise ValueError("config_path_not_available")
         save_source_override(
@@ -1031,6 +1271,15 @@ class EdgeApp:
         camera.width = clean["width"]
         camera.height = clean["height"]
         camera.fps = clean["fps"]
+        camera.device_id = str(clean.get("device_id", camera.device_id))
+        camera.credential_ref = str(
+            clean.get("credential_ref", camera.credential_ref))
+        camera.inference_stream = dict(
+            clean.get("inference_stream", {}) or {})
+        camera.record_stream = dict(clean.get("record_stream", {}) or {})
+        if clean.get("asset") is not None:
+            camera.asset = dict(clean["asset"])
+            self.camera_registry.set(camera_id, camera.asset)
 
         pipe = next(
             (item for item in self._pipes
@@ -1044,20 +1293,66 @@ class EdgeApp:
                 pipe["tracker"] = _build_tracker(
                     camera, [sc for sc, _ in pipe["rules"]])
                 pipe.pop("_last_state", None)
-                if hasattr(new_source, "set_frame_sink"):
-                    new_source.set_frame_sink(
-                        lambda data, width, height, cid=camera_id:
-                        self.preview.submit_raw(cid, data, width, height))
-                    pipe["live_preview"] = True
-                else:
-                    pipe.pop("live_preview", None)
             try:
                 old_source.close()
             except Exception:
                 pass
             self._reset_camera_runtime(camera_id)
             self.health.update_source(new_source.status())
+        record = dict(camera.record_stream or {})
+        if camera.source == "rtsp" and record.get("uri"):
+            record_uri = resolve_uri(
+                str(record["uri"]),
+                str(record.get("credential_ref") or camera.credential_ref),
+                self.credentials)
+            self.clip_recorder.add_camera(
+                camera_id, record_uri, os.path.join(self.data_dir, "recordings"),
+                self.stream_clocks[camera_id],
+                segment_s=float(self.site.evidence.get("segment_s", 2.0)))
+        else:
+            self.clip_recorder.remove_camera(camera_id)
         return self.sources_for_camera(camera_id)
+
+    def camera_assets(self, camera_id: str = "") -> dict:
+        if camera_id:
+            camera = self.site.camera(camera_id)
+            if camera is None:
+                raise KeyError(f"camera_not_found: {camera_id}")
+            return {
+                "camera_id": camera_id,
+                "asset": self.camera_registry.get(camera_id)
+                or dict(camera.asset or {}),
+            }
+        return {
+            "items": [
+                {"camera_id": camera.camera_id,
+                 "asset": self.camera_registry.get(camera.camera_id)
+                 or dict(camera.asset or {})}
+                for camera in self.site.cameras
+            ]
+        }
+
+    def update_camera_asset(self, camera_id: str, asset: dict) -> dict:
+        if self.site.camera(camera_id) is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        self.camera_registry.set(camera_id, asset)
+        self.audit.log("config", "camera_asset_updated", camera=camera_id)
+        return self.camera_assets(camera_id)
+
+    def onvif_discover(self, timeout_s: float = 2.0,
+                       interface: str = "0.0.0.0") -> dict:
+        timeout_s = min(5.0, max(0.2, float(timeout_s)))
+        return {"items": discover_onvif(timeout_s, interface)}
+
+    def onvif_probe(self, endpoint: str, username: str = "",
+                    password: str = "") -> dict:
+        client = OnvifClient(endpoint, username, password)
+        device = client.get_device_information()
+        profiles = client.get_profiles()
+        for profile in profiles:
+            token = profile.get("token", "")
+            profile["uri"] = client.get_stream_uri(token) if token else ""
+        return {"device": device, "profiles": profiles}
 
     def reload_config(self, actor: str = "system") -> dict:
         """发布或回滚后重建感知/规则/信控，保留事件库与审计底座。"""
@@ -1084,6 +1379,8 @@ class EdgeApp:
                 except Exception:
                     pass
             raise
+        new_detector = build_detector(candidate)
+        new_pose = build_pose_estimator(candidate)
 
         with self._source_lock:
             self.site = candidate
@@ -1093,7 +1390,9 @@ class EdgeApp:
                 time_guard=self.time_authority.control_allowed)
             self.gate.start()
             self.auth = Auth(candidate.tokens)
-            self.detector = build_detector(candidate)
+            self.detector = new_detector
+            self.pose_estimator = new_pose
+            self._pose_load_error = ""
             self.manager.site_id = candidate.site_id
             self._pipes = []
             for camera, source in created:
@@ -1110,14 +1409,29 @@ class EdgeApp:
                     "rules": rules,
                     "freeze_detector": _freeze_detector(
                         candidate, camera.camera_id),
+                    "quality_monitor": self.quality_monitors.setdefault(
+                        camera.camera_id, VideoQualityMonitor()),
+                    "stream_clock": self.stream_clocks.setdefault(
+                        camera.camera_id, StreamClockAligner()),
+                    "_pose_cache": {},
+                    "_pose_last_sample": {},
+                    "_pose_sample_count": {},
                 }
-                if hasattr(source, "set_frame_sink"):
-                    source.set_frame_sink(
-                        lambda data, width, height, cid=camera.camera_id:
-                        self.preview.submit_raw(cid, data, width, height))
-                    pipe["live_preview"] = True
                 self._pipes.append(pipe)
                 self.health.update_source(source.status())
+                record = dict(camera.record_stream or {})
+                if camera.source == "rtsp" and record.get("uri"):
+                    record_uri = resolve_uri(
+                        str(record["uri"]),
+                        str(record.get("credential_ref")
+                            or camera.credential_ref),
+                        self.credentials)
+                    self.clip_recorder.add_camera(
+                        camera.camera_id, record_uri,
+                        os.path.join(self.data_dir, "recordings"),
+                        self.stream_clocks[camera.camera_id],
+                        segment_s=float(
+                            candidate.evidence.get("segment_s", 2.0)))
         for old_pipe in old_pipes:
             try:
                 old_pipe["source"].close()
@@ -1159,7 +1473,7 @@ class EdgeApp:
                 rule_version=sc.rule_version,
                 model_version=self.detector.model_version, frame=frame,
                 fps=pipe["camera"].fps,
-                detections=pipe.get("_detections"),
+                detections=pipe.get("_privacy_detections"),
                 source_uri=str(getattr(pipe["camera"], "uri", "") or ""))
         elif hit.kind in ("demand_on", "demand_escalate"):
             p = hit.payload
@@ -1227,19 +1541,171 @@ class EdgeApp:
                            camera=pipe["camera"].camera_id,
                            scenario=sc.scenario, **hit.payload)
 
+    def _pose_observations(self, pipe, frame: Frame, tracks, rule) -> dict:
+        config = dict(self.site.models.get("pose", {}) or {})
+        cache = pipe["_pose_cache"]
+        ttl_s = float(config.get("cache_ttl_s", 1.5))
+        alive = {track.track_id for track in tracks}
+        for track_id, observation in list(cache.items()):
+            if track_id not in alive or frame.ts - observation.ts > ttl_s:
+                cache.pop(track_id, None)
+                pipe["_pose_last_sample"].pop(track_id, None)
+                pipe["_pose_sample_count"].pop(track_id, None)
+
+        estimator = self.pose_estimator
+        if estimator is None:
+            return dict(cache)
+        interval = float(config.get("sample_interval_s", 0.4))
+        max_samples = int(config.get("max_samples_per_track", 3))
+        min_box_px = int(config.get("min_box_px", 64))
+        candidates = rule.pose_candidates(tracks)
+        candidate = next((
+            track for track in candidates
+            if frame.ts - pipe["_pose_last_sample"].get(
+                track.track_id, float("-inf")) >= interval
+            and pipe["_pose_sample_count"].get(track.track_id, 0) < max_samples
+            and track.det.h * frame.height >= min_box_px
+        ), None)
+        if candidate is None:
+            return dict(cache)
+
+        started = time.perf_counter()
+        try:
+            result = estimator.estimate(frame.image, candidate.det)
+            observation = PoseObservation(
+                track_id=candidate.track_id,
+                ts=frame.ts,
+                keypoints=list(result.get("keypoints", [])),
+                score=float(result.get("score", 0.0)),
+                model_version=estimator.model_version,
+                inference_ms=round(
+                    (time.perf_counter() - started) * 1000.0, 2),
+            )
+            cache[candidate.track_id] = observation
+        except Exception as exc:
+            observation = PoseObservation(
+                track_id=candidate.track_id, ts=frame.ts,
+                keypoints=[], score=0.0,
+                model_version=getattr(
+                    estimator, "model_version", "rtmpose"),
+                inference_ms=round(
+                    (time.perf_counter() - started) * 1000.0, 2),
+                error=f"{type(exc).__name__}: {exc}",
+            )
+            cache[candidate.track_id] = observation
+            self.audit.log(
+                "models", "pose_inference_failed",
+                camera=pipe["camera"].camera_id,
+                track_id=candidate.track_id, error=observation.error)
+        pipe["_pose_last_sample"][candidate.track_id] = frame.ts
+        pipe["_pose_sample_count"][candidate.track_id] = (
+            pipe["_pose_sample_count"].get(candidate.track_id, 0) + 1)
+        return dict(cache)
+
+    def _device_unavailable_after(self, camera_id: str) -> float:
+        scenario = next(
+            (item for item in self.site.scenarios
+             if item.camera_id == camera_id and item.scenario == "F01"), None)
+        params = scenario.params if scenario else {}
+        try:
+            return max(0.0, float(params.get("device_unavailable_s", 5.0)))
+        except (TypeError, ValueError):
+            return 5.0
+
+    def _set_device_anomaly(self, pipe: dict, anomaly: str, active: bool,
+                            ts: float, source_state: str = "") -> None:
+        camera_id = pipe["camera"].camera_id
+        alerts = pipe.setdefault("_device_alerts", {})
+        key = f"DEVICE:{camera_id}:{anomaly}"
+        is_open = self.manager.has_open_key(key)
+        was_active = bool(alerts.get(anomaly, False))
+        if active and (was_active or is_open):
+            alerts[anomaly] = True
+            return
+        if not active and not was_active and not is_open:
+            alerts[anomaly] = False
+            return
+        if not active and not is_open:
+            alerts[anomaly] = False
+            return
+        message = {
+            "source_unavailable": "视频源不可用", "frozen": "画面冻结",
+            "overexposed": "画面过曝", "underexposed": "画面欠曝",
+            "blurred": "画面模糊", "covered": "镜头遮挡",
+            "stream_misaligned": "主子码流时间偏差超限",
+        }.get(anomaly, "设备异常")
+        kind = "event_new" if active else "event_recover"
+        severity = ((Severity.CRITICAL if anomaly == "frozen" else Severity.WARN)
+                    if active else Severity.INFO)
+        hit = RuleHit(kind, ts, severity, {
+            "key": key, "zone_id": "设备状态",
+            "reason": message if active else f"{message}已恢复",
+            "device_anomaly": anomaly, "source_state": source_state,
+        })
+        event = self.manager.on_hit(
+            hit, camera_id=camera_id, scenario="DEVICE",
+            rule_version="device-health-v1",
+            model_version=self.detector.model_version)
+        if event is not None:
+            alerts[anomaly] = active
+
+    def _update_source_anomaly(self, pipe: dict, status: dict,
+                               now_mono: float, ts: float) -> None:
+        state = str(status.get("state", "unknown")).lower()
+        if pipe["camera"].source in ("file", "synthetic") and state == "exhausted":
+            pipe.pop("_source_unavailable_since", None)
+            return
+        if state == "ok":
+            pipe.pop("_source_unavailable_since", None)
+            self._set_device_anomaly(
+                pipe, "source_unavailable", False, ts, source_state=state)
+            return
+        since = pipe.setdefault("_source_unavailable_since", now_mono)
+        if now_mono - since >= self._device_unavailable_after(
+                pipe["camera"].camera_id):
+            self._set_device_anomaly(
+                pipe, "source_unavailable", True, ts, source_state=state)
+
     def process_frame(self, pipe, frame: Frame, source=None) -> None:
         source = source or pipe["source"]
         st = source.status()
         if st.get("source") == "none" or st.get("state") == "disconnected":
             return
+        now_mono = time.monotonic()
+        self._update_source_anomaly(pipe, st, now_mono, frame.ts)
         if st.get("state") == "ok" and pipe.get("_last_state") == "reconnecting":
             pipe["tracker"] = _build_tracker(
                 pipe["camera"], [sc for sc, _ in pipe["rules"]])
         pipe["_last_state"] = st.get("state")
-        self.clips.push(pipe["camera"].camera_id, frame.ts, frame.image)
+        aligner = pipe.get("stream_clock")
+        if aligner is not None:
+            pipe["_stream_alignment"] = aligner.update(
+                "sub",
+                frame.media_ts if frame.media_ts is not None
+                else (frame.arrival_wall_ts or frame.ts),
+                frame.arrival_mono if frame.arrival_mono is not None
+                else now_mono)
+            self._set_device_anomaly(
+                pipe, "stream_misaligned",
+                bool(pipe["_stream_alignment"].get("calibrated")) and
+                not bool(pipe["_stream_alignment"].get("within_limit")),
+                frame.ts, source_state="ok")
+        quality_monitor = pipe.get("quality_monitor")
+        quality = (
+            quality_monitor.update(frame.image, frame.ts)
+            if quality_monitor is not None else {})
+        pipe["_quality"] = quality
+        for issue in ("overexposed", "underexposed", "blurred", "covered"):
+            self._set_device_anomaly(
+                pipe, issue, bool(quality.get(issue, {}).get("state")),
+                frame.ts, source_state="ok")
         started = time.perf_counter()
         dets = self.detector.detect(frame.image)
         camera_id = pipe["camera"].camera_id
+        privacy_frame, _ = protect_privacy(
+            frame.image, dets, policy="strict")
+        self.clips.push(camera_id, frame.ts, privacy_frame)
+        pipe["_privacy_detections"] = dets
         visible_dets, excluded_count = self._apply_f01_exclusions(
             camera_id, dets)
         pipe["_detections"] = visible_dets
@@ -1286,15 +1752,11 @@ class EdgeApp:
                 ],
                 "_monotonic": time.monotonic(),
             }
-        needs_overlay = self.preview_overlay_active(camera_id)
-        needs_annotated_preview = needs_overlay or not pipe.get("live_preview")
-        annotated = (annotate_detections(
-            frame.image, visible_dets, inference_ms)
-                     if needs_annotated_preview else None)
-        if needs_overlay:
+        annotated = annotate_detections(
+            privacy_frame, visible_dets, inference_ms)
+        if self.preview_overlay_active(camera_id):
             self.overlay_preview.submit_image(camera_id, annotated)
-        if not pipe.get("live_preview"):
-            self.preview.submit_image(camera_id, annotated)
+        self.preview.submit_image(camera_id, annotated)
         include_coasting = any(
             scenario.scenario == "F02"
             for scenario, _ in pipe["rules"])
@@ -1303,10 +1765,18 @@ class EdgeApp:
         with self._rules_lock:
             rules = list(pipe["rules"])
         for sc, rule in rules:
-            hits = rule.update(frame.ts, tracks)
+            if sc.scenario == "F02" and hasattr(rule, "pose_candidates"):
+                poses = self._pose_observations(
+                    pipe, frame, tracks, rule)
+                hits = rule.update(frame.ts, tracks, poses)
+            else:
+                hits = rule.update(frame.ts, tracks)
             if frozen and sc.scenario == "F01":
                 hits = [hit for hit in hits if hit.kind == "event_recover"]
             for hit in hits:
+                observer = getattr(self, "_hit_observer", None)
+                if callable(observer):
+                    observer(sc, hit, frame)
                 self._handle_hit(pipe, sc, rule, hit, frame)
         self.gate.tick(
             frame.ts, now_mono=time.monotonic(), sim_time=frame.ts)
@@ -1319,6 +1789,7 @@ class EdgeApp:
         rounds = 0
         exhausted: set[int] = set()
         t_start = time.monotonic()
+        self._cleanup_evidence_if_due()
         min_fps = min(p["camera"].fps for p in self._pipes)
         period = 1.0 / min_fps  # 一轮各源各一帧 ≈ 一个帧周期
         while True:
@@ -1358,6 +1829,7 @@ class EdgeApp:
                             camera=camera_id, error=message)
                     time.sleep(0.05)
             rounds += 1
+            self._cleanup_evidence_if_due()
             if speed > 0:
                 time.sleep(period / speed)
         stats = {"rounds": rounds,
@@ -1368,6 +1840,7 @@ class EdgeApp:
         return stats
 
     def close(self) -> None:
+        self.replays.close()
         self.gate.close()
         self.time_authority.close()
         self.outbox.close()
@@ -1379,3 +1852,17 @@ class EdgeApp:
         self.vlm.close()
         self.clips.clear()
         self.store.close()
+
+    def _cleanup_evidence_if_due(self, force: bool = False) -> dict:
+        now = time.monotonic()
+        if not force and now - self._last_evidence_cleanup < 3600.0:
+            return {"removed": 0, "bytes": 0}
+        self._last_evidence_cleanup = now
+        result = cleanup_evidence(
+            os.path.join(self.data_dir, "evidence"),
+            self.store, self.retention_days, audit=self.audit)
+        self.audit.log(
+            "storage", "retention_check",
+            retention_days=self.retention_days,
+            removed=result["removed"], bytes_freed=result["bytes"])
+        return result

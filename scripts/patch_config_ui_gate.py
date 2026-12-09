@@ -73,7 +73,8 @@ MAX_IMAGE_BYTES = 20 * 1024 * 1024
 
 
 def _config_ui_enabled() -> bool:
-    return os.environ.get("K3_CONFIG_UI_ENABLED", "0") in ("1", "true", "yes", "on")
+    return os.environ.get(
+        "K3_CONFIG_UI_ENABLED", "1").lower() in ("1", "true", "yes", "on")
 
 
 def _config_ui_disabled(handler) -> bool:

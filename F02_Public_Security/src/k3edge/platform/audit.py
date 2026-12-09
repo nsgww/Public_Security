@@ -14,6 +14,10 @@ class AuditLog:
         self._path = path
         self._lock = threading.Lock()
 
+    @property
+    def path(self) -> str:
+        return self._path
+
     def log(self, actor: str, action: str, **fields) -> None:
         rec = {"ts": now_iso(), "actor": actor, "action": action}
         rec.update(fields)

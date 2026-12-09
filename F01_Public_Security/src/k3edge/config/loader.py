@@ -8,8 +8,10 @@ from __future__ import annotations
 import yaml
 
 from .models import CameraCfg, ScenarioCfg, SiteCfg, ZoneCfg
+from .cameras import validate_asset
+from .credentials import migrate_legacy_source
 from .model_overrides import apply_model_overrides, load_model_overrides
-from .sources import apply_source_overrides, load_source_overrides
+from .sources import apply_source_overrides, load_source_overrides, normalize_source
 from .thresholds import apply_threshold_overrides, load_threshold_overrides
 from .zones import apply_zone_overrides, load_zone_overrides
 
@@ -50,6 +52,13 @@ def load_site(path: str, apply_overrides: bool = True) -> SiteCfg:
         raw = yaml.safe_load(f)
     if not isinstance(raw, dict):
         raise ConfigError(f"{path}: 顶层必须是 mapping")
+    try:
+        for camera in raw.get("cameras", []) or []:
+            if isinstance(camera, dict):
+                migrate_legacy_source(
+                    path, str(camera.get("camera_id", "")), camera)
+    except ValueError as exc:
+        raise ConfigError(str(exc)) from exc
     if apply_overrides:
         try:
             apply_source_overrides(raw, load_source_overrides(path))
@@ -71,15 +80,32 @@ def load_site(path: str, apply_overrides: bool = True) -> SiteCfg:
         src = c.get("source", "")
         _check(bool(cid), errors, f"{ctx}: camera_id 缺失")
         _check(src in KNOWN_SOURCES, errors, f"{ctx}: 未知 source={src}")
-        if src in ("file", "rtsp"):
-            _check(bool(c.get("uri")), errors, f"{ctx}: source={src} 需要 uri")
         if src == "synthetic":
             _check(bool(c.get("scene")), errors, f"{ctx}: synthetic 需要 scene")
-        _check(int(c.get("fps", 10)) > 0, errors, f"{ctx}: fps 必须为正")
+        clean = dict(c)
+        if src in ("file", "rtsp", "none"):
+            try:
+                clean = {**c, **normalize_source(c)}
+            except (TypeError, ValueError) as exc:
+                errors.append(f"{ctx}: {exc}")
+        if src in ("file", "rtsp"):
+            _check(bool(clean.get("uri")), errors, f"{ctx}: source={src} 需要 uri")
+        try:
+            asset = validate_asset(dict(clean.get("asset", {}) or {}))
+        except (TypeError, ValueError) as exc:
+            errors.append(f"{ctx}: {exc}")
+            asset = {}
+        _check(int(clean.get("fps", 10)) > 0, errors, f"{ctx}: fps 必须为正")
         cameras.append(CameraCfg(
-            camera_id=cid, source=src, uri=c.get("uri", ""),
-            width=int(c.get("width", 640)), height=int(c.get("height", 360)),
-            fps=int(c.get("fps", 10)), scene=c.get("scene", ""),
+            camera_id=cid, source=src, uri=clean.get("uri", ""),
+            width=int(clean.get("width", 640)),
+            height=int(clean.get("height", 360)),
+            fps=int(clean.get("fps", 10)), scene=clean.get("scene", ""),
+            device_id=str(clean.get("device_id", "")),
+            inference_stream=dict(clean.get("inference_stream", {}) or {}),
+            record_stream=dict(clean.get("record_stream", {}) or {}),
+            credential_ref=str(clean.get("credential_ref", "")),
+            asset=asset,
         ))
     cam_ids = {c.camera_id for c in cameras}
     _check(len(cam_ids) == len(cameras), errors, "camera_id 重复")

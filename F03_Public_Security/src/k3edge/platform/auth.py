@@ -1,8 +1,4 @@
-"""兼容鉴权接口：当前部署默认全部权限，不再校验令牌。
-
-保留 Auth 接口是为了避免上层路由改动。若后续恢复权限控制，只需在此处
-恢复令牌到角色的映射和 require() 校验。
-"""
+"""令牌到角色的最小鉴权接口。"""
 from __future__ import annotations
 
 
@@ -16,8 +12,13 @@ class Auth:
         self._role_by_token = {str(v): str(k) for k, v in tokens.items() if v}
 
     def role_of(self, token: str | None) -> str:
-        return "admin"
+        role = self._role_by_token.get(str(token)) if token else None
+        if role is None:
+            raise AuthError("invalid_token")
+        return role
 
     def require(self, token: str | None, *roles: str) -> str:
-        """默认全部权限，忽略令牌和角色要求。"""
-        return "admin"
+        role = self.role_of(token)
+        if roles and role not in roles:
+            raise AuthError("forbidden")
+        return role

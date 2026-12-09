@@ -39,6 +39,20 @@ class SignalGate:
         if self._audit is not None:
             self._audit.log("signal_gate", action, **fields)
 
+    def set_mode(self, mode: str) -> None:
+        if mode not in MODES:
+            raise ValueError(f"非法信控模式: {mode!r}（可选 {MODES}）")
+        previous = self.mode
+        self.mode = mode
+        if mode == "sim":
+            self.sims = {
+                jid: JunctionSim(jid, jcfg)
+                for jid, jcfg in self.junctions.items()
+            }
+        else:
+            self.sims = {}
+        self._log("mode_change", previous_mode=previous, mode=mode)
+
     def _receipt(self, req: SignalRequest, status: str, reason: str = "") -> dict:
         return {"request_id": req.request_id, "status": status, "reason": reason}
 

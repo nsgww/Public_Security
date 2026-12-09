@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import json
 import queue
 import subprocess
 import threading
@@ -13,6 +14,7 @@ import time
 
 import numpy as np
 
+from ..config.credentials import resolve_runtime_uri
 from ..domain import Frame
 from .base import FrameSource
 
@@ -26,7 +28,7 @@ class RtspSource(FrameSource):
                  height: int = 1080, fps: float = 10,
                  connect_timeout_s: float = 8.0, read_timeout_s: float = 12.0):
         self.source_id = source_id
-        self.uri = uri
+        self.uri = resolve_runtime_uri(source_id, uri)
         self.width, self.height = int(width), int(height)
         self.fps = float(fps)
         self._proc: subprocess.Popen | None = None
@@ -47,6 +49,13 @@ class RtspSource(FrameSource):
         self._last_frame_at = 0.0
         self._dropped = 0
         self._frame_sink = None
+        self._probe_started_at = 0.0
+        self._probe_thread: threading.Thread | None = None
+        self._stream_info = {
+            "codec": "", "input_width": None, "input_height": None,
+            "input_fps": None, "bitrate_kbps": None,
+            "bitrate_measured_at": "",
+        }
 
     def set_frame_sink(self, sink) -> None:
         """Receive decoded RGB bytes before they enter the analysis queue."""
@@ -70,6 +79,59 @@ class RtspSource(FrameSource):
         self._seq = 0
         self._spawn_at = time.monotonic()
         self._last_frame_at = 0.0
+        if (self._probe_thread is None or not self._probe_thread.is_alive()) \
+                and time.monotonic() - self._probe_started_at >= 60.0:
+            self._probe_started_at = time.monotonic()
+            self._probe_thread = threading.Thread(
+                target=self._probe_stream, daemon=True,
+                name=f"rtsp-probe-{self.source_id}")
+            self._probe_thread.start()
+
+    def _probe_stream(self) -> None:
+        """Sample compressed input packets, not preview JPEG/raw output bytes."""
+        try:
+            info = subprocess.run([
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height,avg_frame_rate,bit_rate",
+                "-of", "json", self.uri,
+            ], capture_output=True, timeout=8, check=False)
+            payload = json.loads(info.stdout.decode("utf-8", "replace") or "{}")
+            stream = (payload.get("streams") or [{}])[0]
+            frame_rate = str(stream.get("avg_frame_rate", ""))
+            measured_fps = None
+            if "/" in frame_rate:
+                num, den = frame_rate.split("/", 1)
+                measured_fps = (
+                    float(num) / float(den) if float(den) else None)
+            started = time.monotonic()
+            packets = subprocess.run([
+                "ffprobe", "-v", "error", "-select_streams", "v:0",
+                "-read_intervals", "%+3", "-show_packets",
+                "-show_entries", "packet=size", "-of", "csv=p=0", self.uri,
+            ], capture_output=True, timeout=8, check=False)
+            elapsed = max(0.1, time.monotonic() - started)
+            total = 0
+            for line in packets.stdout.decode("ascii", "ignore").splitlines():
+                try:
+                    total += int(line.split(",", 1)[0].strip())
+                except ValueError:
+                    continue
+            bitrate = round(total * 8 / elapsed / 1000.0, 1) if total else None
+            self._stream_info = {
+                "codec": str(stream.get("codec_name", "")),
+                "input_width": stream.get("width"),
+                "input_height": stream.get("height"),
+                "input_fps": (
+                    round(measured_fps, 2)
+                    if measured_fps is not None else None),
+                "bitrate_kbps": bitrate,
+                "bitrate_measured_at": time.strftime(
+                    "%Y-%m-%dT%H:%M:%S%z"),
+            }
+        except (OSError, ValueError, TypeError, subprocess.TimeoutExpired,
+                json.JSONDecodeError):
+            return
 
     def ffmpeg_command(self) -> list[str]:
         """Low-latency RTSP command based on the vendor YOLOVision pipeline."""
@@ -161,6 +223,7 @@ class RtspSource(FrameSource):
             self._schedule_retry()
             return None
         ts = time.time()
+        arrival_mono = time.monotonic()
         seq = self._seq
         self._seq += 1
         self._attempt = 0
@@ -169,11 +232,13 @@ class RtspSource(FrameSource):
         now = time.monotonic()
         self._read_times = [t for t in self._read_times if now - t <= 5.0]
         self._read_times.append(now)
-        return Frame(seq=seq, ts=ts, mono=max(0.0, ts - self._t0),
+        return Frame(seq=seq, ts=ts, mono=arrival_mono,
                      image=np.frombuffer(data, dtype=np.uint8).reshape(
                          self.height, self.width, 3),
                      source_id=self.source_id, width=self.width,
-                     height=self.height)
+                     height=self.height, media_ts=None,
+                     arrival_wall_ts=ts, arrival_mono=arrival_mono,
+                     stream_role="sub")
 
     def _schedule_retry(self) -> None:
         delay = _BACKOFF[min(self._attempt, len(_BACKOFF) - 1)]
@@ -201,7 +266,11 @@ class RtspSource(FrameSource):
             fps = round((len(self._read_times) - 1) / span, 2) if span > 0 else 0.0
         return {"camera_id": self.source_id, "state": self._state,
                 "fps": fps if self._state == "ok" else 0.0, "measured_fps": fps,
-                "reconnects": self._reconnects, "dropped_frames": self._dropped}
+                "reconnects": self._reconnects, "dropped_frames": self._dropped,
+                "frame_age_ms": (
+                    round((time.monotonic() - self._last_frame_at) * 1000, 1)
+                    if self._last_frame_at else None),
+                **self._stream_info}
 
     def close(self) -> None:
         self._stop.set()

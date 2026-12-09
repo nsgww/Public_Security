@@ -24,12 +24,27 @@ class HealthMonitor:
         if cid:
             self._sources[cid] = dict(status)
 
-    def disk_used_pct(self) -> float:
+    def disk_info(self) -> dict:
+        path = os.path.abspath(self.data_dir)
         try:
-            usage = shutil.disk_usage(os.path.abspath(self.data_dir))
-            return round(usage.used / usage.total * 100.0, 1)
+            usage = shutil.disk_usage(path)
+            used_percent = round(usage.used / usage.total * 100.0, 1)
         except OSError:
-            return -1.0
+            return {
+                "used_percent": -1.0,
+                "free_bytes": None,
+                "total_bytes": None,
+                "path": path,
+            }
+        return {
+            "used_percent": used_percent,
+            "free_bytes": int(usage.free),
+            "total_bytes": int(usage.total),
+            "path": path,
+        }
+
+    def disk_used_pct(self) -> float:
+        return float(self.disk_info()["used_percent"])
 
     @staticmethod
     def _process_info() -> dict:
@@ -90,11 +105,16 @@ class HealthMonitor:
 
     def snapshot(self, signal_info: dict, counts: dict,
                  notification_info: dict | None = None) -> dict:
-        pct = self.disk_used_pct()
+        disk = self.disk_info()
+        pct = float(disk["used_percent"])
         notifications = dict(notification_info or {})
         notifications.setdefault(
             "pending_count", int(counts.get("outbox_pending", 0)))
         link_status = signal_info.get("link_status", "unknown")
+        sources = list(self._sources.values())
+        online = sum(source.get("state") == "ok" for source in sources)
+        reconnecting = sum(
+            source.get("state") == "reconnecting" for source in sources)
         return {
             "device": {
                 "uptime_s": round(time.monotonic() - self._start, 1),
@@ -102,8 +122,15 @@ class HealthMonitor:
                 "disk_low_watermark": pct >= self.low_watermark_pct,
                 "temperature": self._temperature_info(),
             },
+            "cameras": {
+                "total": len(sources),
+                "online": online,
+                "offline": len(sources) - online - reconnecting,
+                "reconnecting": reconnecting,
+            },
+            "disk": disk,
             "process": self._process_info(),
-            "sources": list(self._sources.values()),
+            "sources": sources,
             "time": self._time_info(),
             "signal": signal_info,
             "control_link": {

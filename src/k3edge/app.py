@@ -19,12 +19,17 @@ from .api import ApiContext, ApiServer
 from .api.preview import PreviewStore
 from .config.models import SiteCfg, ZoneCfg
 from .config.model_overrides import normalize_detector, save_model_override
+from .config.roles import (
+    detector_role, role_model_file, role_runtime_path, resolve_model_file,
+    service_roles)
 from .config.sources import normalize_source, save_source_override
 from .config.thresholds import save_threshold_override
 from .config.versions import load_for_hot_reload
 from .config.zones import normalize_zones, save_zone_override
 from .domain import Frame, ObjClass, SignalRequest, iso_from_ts
-from .events import ClipBuffer, ClipRecorder, EventManager, EventStore, VlmReviewer
+from .events import (
+    ClipBuffer, ClipRecorder, EventManager, EventStore, VlmReviewer,
+    cleanup_evidence)
 from .ingestion.base import FrameSource
 from .ingestion.disconnected import DisconnectedSource
 from .ingestion.synthetic import SyntheticSource
@@ -98,7 +103,13 @@ def build_detector(site: SiteCfg) -> Detector:
     """按配置构建检测器：默认合成演示，onnx 时加载板端量化模型。"""
     m = dict(site.models.get("detector", {}) or {})
     backend = str(m.get("backend", "blob")).lower()
-    path = str(m.get("path", ""))
+    role = detector_role(site)
+    role_path = role_model_file(role)
+    path = role_path or str(m.get("path", ""))
+    if role_path:
+        m["path"] = role_path
+        m["role"] = role
+        site.models["detector"] = m
     if backend in ("onnx", "auto") and path and os.path.exists(path):
         try:
             from .perception.onnx_yolo import OnnxYoloDetector
@@ -131,6 +142,9 @@ class EdgeApp:
                  source_factory=None):
         self.site = site
         self.data_dir = data_dir
+        evidence_cfg = dict(getattr(site, "evidence", {}) or {})
+        self.retention_days = float(evidence_cfg.get("retention_days", 30.0))
+        self._last_evidence_cleanup = time.monotonic()
         self.config_path = config_path
         os.makedirs(data_dir, exist_ok=True)
 
@@ -192,6 +206,15 @@ class EdgeApp:
 
         # 感知与规则：一路摄像机一条流水线
         self.detector: Detector = detector or build_detector(site)
+        for role in service_roles(site):
+            if role != "cv-pose":
+                continue
+            pose_file = role_model_file("cv-pose")
+            if pose_file:
+                pose_cfg = self.site.models.setdefault("pose", {})
+                pose_cfg["path"] = pose_file
+                pose_cfg["role"] = "cv-pose"
+                pose_cfg["runtime_path"] = role_runtime_path("cv-pose")
         self._det_stats: dict[str, dict] = {}
         self._process_error_audit: dict[str, float] = {}
         self._latest_detections: dict[str, dict] = {}
@@ -229,6 +252,8 @@ class EdgeApp:
         self.outbox.flush()
 
     def health_snapshot(self) -> dict:
+        for pipe in self._pipes:
+            self.health.update_source(pipe["source"].status())
         snapshot = self.health.snapshot(
             signal_info=self.gate.readback(),
             counts={"events_open": self.store.count_open(),
@@ -471,6 +496,66 @@ class EdgeApp:
             "available": self._available_models(),
         }
 
+    def models_reload(self, raw: dict) -> dict:
+        """OpenStore 热加载：按 role 用新 runtimePath 重建内存模型。"""
+        if not isinstance(raw, dict):
+            raise ValueError("reload 请求体必须是对象")
+        role = str(raw.get("role", "") or "").strip()
+        if not role:
+            raise ValueError("role 不能为空")
+        roles = service_roles(self.site)
+        if role not in roles:
+            raise ValueError(f"本服务不处理 role: {role}")
+        runtime_path = str(raw.get("runtimePath", "") or "").strip()
+        if not runtime_path:
+            runtime_path = role_runtime_path(role)
+        model_file = resolve_model_file(runtime_path)
+        if not model_file:
+            raise ValueError(
+                f"role {role} 模型不可用: {runtime_path or 'current-roles.json 未配置'}")
+        if role in ("cv-yolo", "cv-counts"):
+            configured = dict(self.site.models.get("detector", {}) or {})
+            from .perception.onnx_yolo import OnnxYoloDetector
+            new_detector = OnnxYoloDetector(
+                model_file, input_size=int(configured.get("input_size", 640)),
+                conf=float(configured.get("conf", 0.25)),
+                iou=float(configured.get("iou", 0.45)),
+                threads=int(configured.get("threads", 8)))
+            with self._model_lock:
+                self.detector = new_detector
+                detector_cfg = self.site.models.setdefault("detector", {})
+                detector_cfg["path"] = model_file
+                detector_cfg["runtime_path"] = runtime_path
+                detector_cfg["role"] = role
+            self.audit.log(
+                "api", "model_reload", role=role, runtime_path=runtime_path,
+                model_path=model_file,
+                model_version=new_detector.model_version)
+        else:  # cv-pose
+            with self._model_lock:
+                pose_cfg = self.site.models.setdefault("pose", {})
+                pose_cfg["path"] = model_file
+                pose_cfg["runtime_path"] = runtime_path
+                pose_cfg["role"] = role
+            self.audit.log(
+                "api", "pose_model_reload", role=role,
+                runtime_path=runtime_path, model_path=model_file)
+        configured = dict(self.site.models.get("detector", {}) or {})
+        return {
+            "roles": roles,
+            "reloaded": {
+                "role": role,
+                "runtimePath": runtime_path,
+                "modelPath": model_file,
+            },
+            "detector": {
+                "path": configured.get("path", ""),
+                "model_version": self.detector.model_version,
+                "execution_provider": getattr(
+                    self.detector, "execution_provider", "CPU"),
+            },
+        }
+
     def update_model(self, camera_id: str, raw: dict) -> dict:
         camera = self.site.camera(camera_id) if camera_id else (
             self.site.cameras[0] if self.site.cameras else None)
@@ -655,6 +740,21 @@ class EdgeApp:
             str(scenario.params.get("junction_id", "")) or None)
         return status
 
+    def set_signal_mode(self, mode: str, actor: str = "system",
+                        reason: str = "") -> dict:
+        mode = str(mode or "").strip()
+        previous = self.gate.mode
+        self.gate.set_mode(mode)
+        self.site.signal["mode"] = mode
+        self.audit.log(
+            actor, "signal_authorization",
+            previous_mode=previous, mode=mode, reason=reason)
+        return {
+            "previous_mode": previous,
+            "mode": mode,
+            "readback": self.gate.readback(),
+        }
+
     def api_context(self, config_path: str = "") -> ApiContext:
         return ApiContext(site=self.site, store=self.store, manager=self.manager,
                           gate=self.gate, auth=self.auth, audit=self.audit,
@@ -673,6 +773,8 @@ class EdgeApp:
                           sources_put=self.update_source,
                           models_get=self.models_for_camera,
                           models_put=self.update_model,
+                          models_reload=self.models_reload,
+                          signal_mode_set=self.set_signal_mode,
                           f03_status=self.f03_status,
                           f03_manual_crossing=self.f03_manual_crossing,
                           f03_takeover=self.f03_takeover,
@@ -1230,6 +1332,7 @@ class EdgeApp:
         rounds = 0
         exhausted: set[int] = set()
         t_start = time.monotonic()
+        self._cleanup_evidence_if_due()
         min_fps = min(p["camera"].fps for p in self._pipes)
         period = 1.0 / min_fps  # 一轮各源各一帧 ≈ 一个帧周期
         while True:
@@ -1269,6 +1372,7 @@ class EdgeApp:
                             camera=camera_id, error=message)
                     time.sleep(0.05)
             rounds += 1
+            self._cleanup_evidence_if_due()
             if speed > 0:
                 time.sleep(period / speed)
         stats = {"rounds": rounds,
@@ -1287,3 +1391,17 @@ class EdgeApp:
         self.vlm.close()
         self.clips.clear()
         self.store.close()
+
+    def _cleanup_evidence_if_due(self, force: bool = False) -> dict:
+        now = time.monotonic()
+        if not force and now - self._last_evidence_cleanup < 3600.0:
+            return {"removed": 0, "bytes": 0}
+        self._last_evidence_cleanup = now
+        result = cleanup_evidence(
+            os.path.join(self.data_dir, "evidence"),
+            self.store, self.retention_days, audit=self.audit)
+        self.audit.log(
+            "storage", "retention_check",
+            retention_days=self.retention_days,
+            removed=result["removed"], bytes_freed=result["bytes"])
+        return result

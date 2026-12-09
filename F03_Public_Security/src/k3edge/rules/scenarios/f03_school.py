@@ -102,6 +102,19 @@ class F03SchoolRule:
 
     # ---------------- 学校日历 ----------------
 
+    def update_calendar(self, calendar: dict) -> None:
+        """Hot-apply a validated calendar without resetting track state."""
+        self.calendar = dict(calendar)
+        self._wait_since = None
+        self._escalate_since = None
+        try:
+            self._tz = ZoneInfo(str(self.calendar.get(
+                "timezone", "Asia/Shanghai")))
+        except Exception:
+            self._tz = ZoneInfo("Asia/Shanghai")
+        self.calendar_state = self._calendar_state(
+            datetime.now(tz=self._tz).timestamp())
+
     def _period_bounds(self, ts: float, start_s: str,
                        end_s: str) -> tuple[float, float, float] | None:
         local = datetime.fromtimestamp(ts, self._tz)
@@ -131,11 +144,19 @@ class F03SchoolRule:
                         self.calendar.get("temporary_school_days", []) or [])
         holidays = set(str(x) for x in
                        self.calendar.get("holidays", []) or [])
+        date_override = next((
+            item for item in self.calendar.get("date_overrides", []) or []
+            if isinstance(item, dict)
+            and str(item.get("date", "")) == date_text
+        ), None)
         workdays = {
             int(x) for x in self.calendar.get("workdays", [1, 2, 3, 4, 5])
         }
-        school_day = date_text in temporary or (
-            date_text not in holidays and local.isoweekday() in workdays)
+        if date_override is not None:
+            school_day = bool(date_override.get("school_day", True))
+        else:
+            school_day = date_text in temporary or (
+                date_text not in holidays and local.isoweekday() in workdays)
         if not school_day:
             return {
                 "active": False, "warning": False, "periods": [],
@@ -145,7 +166,11 @@ class F03SchoolRule:
         active = False
         warning_end = None
         names = []
-        for index, raw in enumerate(self.calendar.get("periods", []) or []):
+        periods = (
+            date_override.get("periods", self.calendar.get("periods", []))
+            if date_override is not None else self.calendar.get("periods", [])
+        )
+        for index, raw in enumerate(periods or []):
             if not isinstance(raw, dict):
                 continue
             bounds = self._period_bounds(

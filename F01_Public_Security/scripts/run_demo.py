@@ -25,7 +25,7 @@ sys.path.insert(0, str(ROOT / "src"))
 from k3edge.api import ApiServer  # noqa: E402
 from k3edge.app import EdgeApp, build_detector  # noqa: E402
 from k3edge.config import load_site  # noqa: E402
-from k3edge.perception import BlobDetector, OnnxYoloDetector  # noqa: E402
+from k3edge.perception import BlobDetector  # noqa: E402
 
 
 def main() -> int:
@@ -66,12 +66,7 @@ def main() -> int:
     if args.detector == "blob":
         detector = BlobDetector()
     elif args.detector == "onnx":
-        m = dict(site.models.get("detector", {}) or {})
-        detector = OnnxYoloDetector(
-            str(m.get("path", "/var/lib/models/yolov8n.q.onnx")),
-            input_size=int(m.get("input_size", 640)),
-            conf=float(m.get("conf", 0.25)), iou=float(m.get("iou", 0.45)),
-            threads=int(m.get("threads", 8)))
+        detector = build_detector(site)
     else:
         detector = build_detector(site)
     app = EdgeApp(site, data_dir=args.data, config_path=args.config, loop=args.loop,
