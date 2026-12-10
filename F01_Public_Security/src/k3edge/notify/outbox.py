@@ -31,8 +31,7 @@ class Outbox:
                  audit=None):
         self.pending_dir = os.path.join(outbox_dir, "pending")
         self.sent_dir = os.path.join(outbox_dir, "sent")
-        os.makedirs(self.pending_dir, exist_ok=True)
-        os.makedirs(self.sent_dir, exist_ok=True)
+        self._ensure_dirs()
         self.webhook_url = webhook_url
         self.timeout_s = timeout_s
         self._audit = audit
@@ -69,9 +68,14 @@ class Outbox:
 
     # ---------------- 写入 ----------------
 
+    def _ensure_dirs(self) -> None:
+        os.makedirs(self.pending_dir, exist_ok=True)
+        os.makedirs(self.sent_dir, exist_ok=True)
+
     @_locked
     def post(self, ev: Event) -> bool:
         """登记一条通知。重复 (event_id, status_version) 直接丢弃。"""
+        self._ensure_dirs()
         key = (ev.event_id, int(ev.status_version))
         if key in self._seen:
             return False
@@ -114,6 +118,7 @@ class Outbox:
 
     @_locked
     def pending_count(self) -> int:
+        self._ensure_dirs()
         return sum(1 for n in os.listdir(self.pending_dir) if n.endswith(".json"))
 
     def start_retry(self, interval_s: float = 5.0) -> None:
@@ -147,6 +152,7 @@ class Outbox:
 
     @_locked
     def snapshot(self) -> dict:
+        self._ensure_dirs()
         now = time.time()
         queued_times = []
         pending = [
@@ -173,6 +179,7 @@ class Outbox:
 
     @_locked
     def records_for_event(self, event_id: str, limit: int = 50) -> list[dict]:
+        self._ensure_dirs()
         records = []
         for directory, status in ((self.pending_dir, "pending"),
                                   (self.sent_dir, "sent")):
@@ -202,6 +209,7 @@ class Outbox:
     @_locked
     def flush(self) -> int:
         """尝试投递全部积压。返回成功条数。webhook 为空 = 仅记录模式。"""
+        self._ensure_dirs()
         delivered = 0
         for name in sorted(os.listdir(self.pending_dir)):
             if not name.endswith(".json"):

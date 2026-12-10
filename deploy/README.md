@@ -67,6 +67,20 @@ systemctl status public-security@F01
 journalctl -u public-security@F01 -f
 ```
 
+## Runtime watchdog
+
+The watchdog units are installed with the main service but remain disabled by
+default. Enable them for the selected projects with:
+
+```bash
+sudo K3_WATCHDOG=1 bash deploy/install_services.sh install
+```
+
+The watchdog checks thread/fd counts and preview liveness every minute and
+restarts a project only after two consecutive unhealthy checks. Optional
+thresholds are `K3_WATCHDOG_THREADS`, `K3_WATCHDOG_FDS`,
+`K3_WATCHDOG_PREVIEW_AGE_MS`, and `K3_WATCHDOG_FAILURES`.
+
 ## 端口与日志
 
 | 实例 | 端口 | 日志 |
@@ -81,6 +95,8 @@ F01 的带检测框 MJPEG 可以转成 RTSP，VLC 播放地址为：
 
 ```text
 rtsp://192.168.1.179:8554/f01-overlay
+rtsp://192.168.1.179:8554/f02-overlay
+rtsp://192.168.1.179:8554/f03-overlay
 ```
 
 链路：

@@ -12,8 +12,9 @@ import queue
 import shutil
 import threading
 import tempfile
+import time
 import zipfile
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import unquote
 from urllib.parse import parse_qs, urlparse, urlsplit, urlunsplit
@@ -25,6 +26,8 @@ from ..config.templates import (
 from ..config.versions import (
     get_current_payload, get_draft, list_versions, publish, rollback, save_draft)
 from ..platform.auth import AuthError
+from .runtime_guard import (
+    BoundedThreadingHTTPServer, configured_guards, with_runtime_metrics)
 
 _UI_PATH = Path(__file__).resolve().parent / "web" / "index.html"
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
@@ -421,20 +424,29 @@ class _Handler(BaseHTTPRequestHandler):
             if not callable(wait):
                 self._err("E_PREVIEW_NOT_READY", "preview_not_ready", 404)
             else:
-                overlay_acquired = False
-                if overlay and callable(self.ctx.preview_overlay_acquire):
-                    try:
-                        self.ctx.preview_overlay_acquire(camera_id)
-                        overlay_acquired = True
-                    except KeyError as exc:
-                        self._err("E_NOT_FOUND", str(exc), 404)
-                        return
+                limiter = getattr(self.ctx, "preview_limiter", None)
+                if limiter is not None and not limiter.acquire(camera_id):
+                    self._err("E_PREVIEW_BUSY", "preview_stream_limit", 429)
+                    return
                 try:
-                    self._mjpeg_preview(camera_id, wait)
+                    overlay_acquired = False
+                    if overlay and callable(self.ctx.preview_overlay_acquire):
+                        try:
+                            self.ctx.preview_overlay_acquire(camera_id)
+                            overlay_acquired = True
+                        except KeyError as exc:
+                            self._err("E_NOT_FOUND", str(exc), 404)
+                            return
+                    try:
+                        self._mjpeg_preview(camera_id, wait)
+                    finally:
+                        if (overlay_acquired
+                                and callable(
+                                    self.ctx.preview_overlay_release)):
+                            self.ctx.preview_overlay_release(camera_id)
                 finally:
-                    if (overlay_acquired
-                            and callable(self.ctx.preview_overlay_release)):
-                        self.ctx.preview_overlay_release(camera_id)
+                    if limiter is not None:
+                        limiter.release(camera_id)
             return
         if path == "/api/preview":
             if self._require_any_role() is None:
@@ -1395,19 +1407,28 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _mjpeg_preview(self, camera_id: str, wait) -> None:
         boundary = b"frame"
+        limiter = getattr(self.ctx, "preview_limiter", None)
+        max_duration = float(getattr(limiter, "max_duration_s", 60.0))
+        deadline = time.monotonic() + max_duration
         self.send_response(200)
         self.send_header(
             "Content-Type",
             "multipart/x-mixed-replace; boundary=frame")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Accel-Buffering", "no")
+        self.send_header("X-Stream-Max-Age", str(int(max_duration)))
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
+        try:
+            self.connection.settimeout(10.0)
+        except OSError:
+            pass
         last_seq = 0
         try:
-            while True:
-                item = wait(camera_id, last_seq, timeout=5.0)
+            while time.monotonic() < deadline:
+                remain = max(0.1, deadline - time.monotonic())
+                item = wait(camera_id, last_seq, timeout=min(5.0, remain))
                 if item is None:
                     continue
                 last_seq = int(item["seq"])
@@ -1457,9 +1478,13 @@ class _Handler(BaseHTTPRequestHandler):
 
 class ApiServer:
     def __init__(self, ctx: ApiContext, host: str = "127.0.0.1", port: int = 8080):
+        limiter, max_workers = configured_guards()
+        ctx.preview_limiter = limiter
+        ctx.health_snapshot = with_runtime_metrics(
+            ctx.health_snapshot, limiter)
         handler = type("BoundHandler", (_Handler,), {"ctx": ctx})
-        self._httpd = ThreadingHTTPServer((host, port), handler)
-        self._httpd.daemon_threads = True
+        self._httpd = BoundedThreadingHTTPServer(
+            (host, port), handler, max_workers=max_workers)
         self._thread: threading.Thread | None = None
 
     @property

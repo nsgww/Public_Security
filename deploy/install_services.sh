@@ -15,8 +15,13 @@ set -euo pipefail
 ROOT="${K3_ROOT:-/opt/Public_Security}"
 UNIT_SRC="$ROOT/deploy/systemd/public-security@.service"
 UNIT_DST="/etc/systemd/system/public-security@.service"
+WATCHDOG_UNIT_SRC="$ROOT/deploy/systemd/public-security-watchdog@.service"
+WATCHDOG_TIMER_SRC="$ROOT/deploy/systemd/public-security-watchdog@.timer"
+WATCHDOG_UNIT_DST="/etc/systemd/system/public-security-watchdog@.service"
+WATCHDOG_TIMER_DST="/etc/systemd/system/public-security-watchdog@.timer"
 PROJECTS="${K3_SERVICES:-F01 F02 F03}"
 SERVICE_USER="${K3_SERVICE_USER:-bianbu}"
+ENABLE_WATCHDOG="${K3_WATCHDOG:-0}"
 
 ACTION="${1:-install}"
 shift || true
@@ -109,6 +114,8 @@ do_install() {
     echo "已备份旧单元: ${UNIT_DST}.bak.${stamp}"
   fi
   install -m 0644 "$UNIT_SRC" "$UNIT_DST"
+  install -m 0644 "$WATCHDOG_UNIT_SRC" "$WATCHDOG_UNIT_DST"
+  install -m 0644 "$WATCHDOG_TIMER_SRC" "$WATCHDOG_TIMER_DST"
   systemctl daemon-reload
 
   for project in $PROJECTS; do
@@ -120,6 +127,16 @@ do_install() {
     echo "ENABLED public-security@${project}.service"
   done
 
+  for project in $PROJECTS; do
+    if [ "$ENABLE_WATCHDOG" = "1" ]; then
+      systemctl enable --now \
+        "public-security-watchdog@${project}.timer"
+      echo "ENABLED public-security-watchdog@${project}.timer"
+    else
+      echo "WATCHDOG public-security-watchdog@${project}.timer installed, not enabled"
+    fi
+  done
+
   if [ "$START" -eq 1 ]; then
     health_wait
   fi
@@ -129,10 +146,12 @@ do_install() {
 do_uninstall() {
   need_root
   for project in $PROJECTS; do
+    systemctl disable --now \
+      "public-security-watchdog@${project}.timer" 2>/dev/null || true
     systemctl disable --now "public-security@${project}.service" 2>/dev/null || true
     echo "DISABLED public-security@${project}.service"
   done
-  rm -f "$UNIT_DST"
+  rm -f "$UNIT_DST" "$WATCHDOG_UNIT_DST" "$WATCHDOG_TIMER_DST"
   systemctl daemon-reload
   echo "已移除 $UNIT_DST"
 }

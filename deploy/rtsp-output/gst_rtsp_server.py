@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Publish the F01 MJPEG overlay as an H.264 RTSP stream."""
+"""Publish F01-F03 MJPEG overlays as H.264 RTSP streams."""
 from __future__ import annotations
 
 import os
@@ -20,28 +20,22 @@ def env_int(name: str, default: int) -> int:
         return default
 
 
-def main() -> int:
-    Gst.init(None)
-
-    host = os.environ.get("F01_HOST", "127.0.0.1")
-    port = env_int("F01_PORT", 18101)
-    camera_id = os.environ.get("F01_CAMERA_ID", "cam-f01")
-    token = os.environ.get("F01_PREVIEW_TOKEN", "demo-duty-token")
-    rtsp_port = env_int("F01_RTSP_PORT", 8554)
-    mount = os.environ.get("F01_RTSP_MOUNT", "/f01-overlay")
-    width = env_int("F01_RTSP_WIDTH", 640)
-    height = env_int("F01_RTSP_HEIGHT", 480)
-    fps = env_int("F01_RTSP_FPS", 10)
+def add_stream(server, mount_points, prefix: str, *,
+               default_port: int, default_camera: str,
+               default_mount: str) -> str:
+    host = os.environ.get(f"{prefix}_HOST", "127.0.0.1")
+    port = env_int(f"{prefix}_PORT", default_port)
+    camera_id = os.environ.get(f"{prefix}_CAMERA_ID", default_camera)
+    token = os.environ.get(f"{prefix}_PREVIEW_TOKEN", "demo-duty-token")
+    mount = os.environ.get(f"{prefix}_RTSP_MOUNT", default_mount)
+    width = env_int(f"{prefix}_RTSP_WIDTH", 640)
+    height = env_int(f"{prefix}_RTSP_HEIGHT", 480)
+    fps = env_int(f"{prefix}_RTSP_FPS", 10)
 
     preview_url = (
         f"http://{host}:{port}/api/preview/stream"
         f"?camera_id={camera_id}&overlay=1&token={token}"
     )
-
-    server = GstRtspServer.RTSPServer()
-    server.set_service(str(rtsp_port))
-    server.set_address("0.0.0.0")
-
     factory = GstRtspServer.RTSPMediaFactory()
     factory.set_shared(False)
     factory.set_latency(100)
@@ -57,14 +51,37 @@ def main() -> int:
         f'! rtph264pay name=pay0 pt=96 config-interval=1 )'
     )
     factory.set_launch(pipeline)
+    mount_points.add_factory(mount, factory)
+    return mount
 
-    server.get_mount_points().add_factory(mount, factory)
+
+def main() -> int:
+    Gst.init(None)
+
+    rtsp_port = env_int("F01_RTSP_PORT", 8554)
+
+    server = GstRtspServer.RTSPServer()
+    server.set_service(str(rtsp_port))
+    server.set_address("0.0.0.0")
+    mount_points = server.get_mount_points()
+    streams = (
+        ("F01", 18101, "cam-f01", "/f01-overlay"),
+        ("F02", 18102, "cam-f02", "/f02-overlay"),
+        ("F03", 18103, "cam-f03", "/f03-overlay"),
+    )
+    mounts = [
+        add_stream(
+            server, mount_points, prefix, default_port=port,
+            default_camera=camera, default_mount=mount)
+        for prefix, port, camera, mount in streams
+    ]
     server.attach(None)
 
-    print(
-        f"F01 RTSP output ready: rtsp://0.0.0.0:{rtsp_port}{mount}",
-        flush=True,
-    )
+    for mount in mounts:
+        print(
+            f"Detection RTSP output ready: rtsp://0.0.0.0:{rtsp_port}{mount}",
+            flush=True,
+        )
 
     loop = GLib.MainLoop()
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -77,5 +94,5 @@ if __name__ == "__main__":
     try:
         raise SystemExit(main())
     except Exception as exc:
-        print(f"F01 RTSP output failed: {exc}", file=sys.stderr, flush=True)
+        print(f"Detection RTSP output failed: {exc}", file=sys.stderr, flush=True)
         raise

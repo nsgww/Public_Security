@@ -1,0 +1,12 @@
+[Unit]
+Description=Public Security runtime watchdog timer (%i)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Persistent=false
+Unit=public-security-watchdog@%i.service
+
+[Install]
+WantedBy=timers.target

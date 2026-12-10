@@ -1046,7 +1046,7 @@
   var STAGE = { new: "新建", escalated: "升级", recovered: "恢复", closed: "结案" };
   var SEV = { info: "提示", warn: "警告", critical: "严重" };
   var SRC = {
-    ok: "在线", exhausted: "回放结束", offline: "离线",
+    ok: "在线", stalled: "无新帧", exhausted: "回放结束", offline: "离线",
     reconnecting: "重连中", disconnected: "已断开"
   };
   var SUB = { green: "绿灯", yellow: "黄灯", red: "红灯", all_red: "全红" };
@@ -1059,6 +1059,7 @@
   var previewStreaming = false;
   var sourceDisconnectedView = false;
   var previewRetryTimer = null;
+  var previewStreamTimer = null;
   var previewLastRecoveryAt = 0;
   var detectionEnabled = localStorage.getItem("k3.detections") !== "0";
   var detectionData = null;
@@ -3064,10 +3065,17 @@
       encodeURIComponent(previewCamera) +
       "&token=" + encodeURIComponent(token) +
       "&t=" + Date.now();
+    clearTimeout(previewStreamTimer);
+    previewStreamTimer = setTimeout(function () {
+      if (previewStreaming && !sourceDisconnectedView && !document.hidden) {
+        startPreview(true);
+      }
+    }, 45000);
   }
 
   function recoverStalledPreview(source) {
-    if (!source || source.state !== "ok" || !previewStreaming) return;
+    if (!source || (source.state !== "ok" && source.state !== "stalled") ||
+        !previewStreaming) return;
     var previewFps = Number(source.preview_fps) || 0;
     var previewAgeMs = Number(source.preview_age_ms) || 0;
     if (previewFps >= 0.2 && previewAgeMs <= 3500) return;

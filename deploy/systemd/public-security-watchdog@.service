@@ -1,0 +1,10 @@
+[Unit]
+Description=Public Security runtime watchdog (%i)
+After=public-security@%i.service
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash /opt/Public_Security/deploy/health_watchdog.sh %i
+User=root
+Group=root
+NoNewPrivileges=true

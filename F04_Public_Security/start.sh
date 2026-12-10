@@ -11,7 +11,8 @@ PYTHON_BIN="${K3_PYTHON:-$DEFAULT_PYTHON}"
 if ! command -v "$PYTHON_BIN" >/dev/null 2>&1; then
   PYTHON_BIN="python3"
 fi
-mkdir -p "$ROOT/data"
+mkdir -p "$ROOT/data/outbox/pending" "$ROOT/data/outbox/sent" \
+  "$ROOT/data/evidence" "$ROOT/data/uploads/videos"
 cd "$ROOT"
 
 if [ "$(id -u)" -eq 0 ]; then

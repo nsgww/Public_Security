@@ -53,6 +53,7 @@ class FileReplaySource(FrameSource):
         self._eof = threading.Event()
         self._seq = 0
         self._dropped = 0
+        self._last_frame_at = 0.0
         self.can_retry = bool(loop)
 
     def set_frame_sink(self, callback) -> None:
@@ -67,7 +68,7 @@ class FileReplaySource(FrameSource):
         if not self.fps:
             self.fps = pfps or 10.0
         self._spawn()
-        self._state = "ok"
+        self._state = "starting"
         print(f"[file] {self.source_id} {self.uri} "
               f"{self.width}x{self.height} @ {self.fps:g}fps")
 
@@ -92,7 +93,7 @@ class FileReplaySource(FrameSource):
             daemon=True, name=f"file-{self.source_id}")
         self._reader.start()
         self._seq = 0
-        self._state = "ok"
+        self._state = "starting"
 
     def _reader_loop(self, proc: subprocess.Popen,
                      q: queue.Queue) -> None:
@@ -114,6 +115,8 @@ class FileReplaySource(FrameSource):
             frame.clear()
             seq = self._seq
             self._seq += 1
+            self._last_frame_at = time.monotonic()
+            self._state = "ok"
             if self._frame_sink is not None:
                 try:
                     self._frame_sink(data, self.width, self.height)
@@ -166,6 +169,8 @@ class FileReplaySource(FrameSource):
         if not data:
             self._state = "exhausted"
             return None
+        self._last_frame_at = time.monotonic()
+        self._state = "ok"
         frame = Frame(seq=seq, ts=ts, mono=max(0.0, ts - self._t0),
                       image=np.frombuffer(data, dtype=np.uint8).reshape(
                           self.height, self.width, 3),
@@ -177,13 +182,28 @@ class FileReplaySource(FrameSource):
         return frame
 
     def status(self) -> dict:
+        now = time.monotonic()
         fps = 0.0
         if len(self._read_times) >= 2:
             span = self._read_times[-1] - self._read_times[0]
             fps = round((len(self._read_times) - 1) / span, 2) if span > 0 else 0.0
-        return {"camera_id": self.source_id, "state": self._state,
-                "fps": fps or float(self.fps), "measured_fps": fps,
-                "dropped_frames": self._dropped}
+        state = self._state
+        if self._proc is not None and self._proc.poll() is not None:
+            state = "reconnecting" if self.loop else "error"
+        stall_after = max(3.0, 4.0 / max(1.0, float(self.fps)))
+        if (state == "ok" and self._last_frame_at
+                and now - self._last_frame_at > stall_after):
+            state = "stalled"
+        return {
+            "camera_id": self.source_id,
+            "state": state,
+            "fps": fps if state == "ok" else 0.0,
+            "measured_fps": fps,
+            "dropped_frames": self._dropped,
+            "frame_age_ms": (
+                round((now - self._last_frame_at) * 1000.0, 1)
+                if self._last_frame_at else None),
+        }
 
     def close(self) -> None:
         self._stop.set()
