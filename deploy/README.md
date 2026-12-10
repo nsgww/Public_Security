@@ -75,6 +75,50 @@ journalctl -u public-security@F01 -f
 | `public-security@F02` | 18102 | `journalctl -u public-security@F02` |
 | `public-security@F03` | 18103 | `journalctl -u public-security@F03` |
 
+## F01 检测画面 RTSP 输出
+
+F01 的带检测框 MJPEG 可以转成 RTSP，VLC 播放地址为：
+
+```text
+rtsp://192.168.1.179:8554/f01-overlay
+```
+
+链路：
+
+```text
+F01 MJPEG（overlay=1）
+  -> GStreamer 解码 MJPEG
+  -> openh264 编码 H.264
+  -> GStreamer RTSP Server
+  -> VLC
+```
+
+MediaMTX 官方当前没有 RISC-V 预编译包，因此使用板端已有的
+GStreamer RTSP Server 提供等价服务，VLC 地址保持
+`rtsp://<板卡IP>:8554/f01-overlay`。
+
+启动：
+
+```bash
+cd /opt/Public_Security
+sudo bash deploy/install_rtsp_output.sh install
+```
+
+停止：
+
+```bash
+sudo bash deploy/install_rtsp_output.sh stop
+sudo bash deploy/install_rtsp_output.sh status
+```
+
+编码器可通过环境变量覆盖：
+
+```bash
+F01_RTSP_WIDTH=640
+F01_RTSP_HEIGHT=480
+F01_RTSP_FPS=10
+```
+
 输出统一进 journal，按 `SyslogIdentifier=public-security-<实例>` 区分。
 
 ## 参数覆盖
