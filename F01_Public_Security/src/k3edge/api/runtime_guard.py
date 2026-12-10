@@ -37,11 +37,13 @@ def process_resource_snapshot() -> dict:
 class PreviewStreamLimiter:
     """Cap concurrent MJPEG responses and expire long-lived streams."""
 
-    def __init__(self, *, max_per_camera: int = 2, max_total: int = 4,
-                 max_duration_s: float = 60.0):
+    def __init__(self, *, max_per_camera: int = 4, max_total: int = 8,
+                 max_duration_s: float = 0.0,
+                 stall_timeout_s: float = 15.0):
         self.max_per_camera = max(1, int(max_per_camera))
         self.max_total = max(self.max_per_camera, int(max_total))
-        self.max_duration_s = max(5.0, float(max_duration_s))
+        self.max_duration_s = max(0.0, float(max_duration_s))
+        self.stall_timeout_s = max(5.0, float(stall_timeout_s))
         self._lock = threading.Lock()
         self._active: dict[str, int] = {}
         self._total = 0
@@ -81,6 +83,7 @@ class PreviewStreamLimiter:
                 "max_per_camera": self.max_per_camera,
                 "max_total": self.max_total,
                 "max_duration_s": self.max_duration_s,
+                "stall_timeout_s": self.stall_timeout_s,
             }
 
 
@@ -138,9 +141,9 @@ def with_runtime_metrics(health_snapshot, limiter: PreviewStreamLimiter):
 
 def configured_guards():
     limiter = PreviewStreamLimiter(
-        max_per_camera=_env_int("K3_PREVIEW_MAX_CLIENTS_PER_CAMERA", 2),
-        max_total=_env_int("K3_PREVIEW_MAX_CLIENTS", 4),
-        max_duration_s=_env_float("K3_PREVIEW_STREAM_MAX_S", 60.0, 5.0),
+        max_per_camera=_env_int("K3_PREVIEW_MAX_CLIENTS_PER_CAMERA", 4),
+        max_total=_env_int("K3_PREVIEW_MAX_CLIENTS", 8),
+        stall_timeout_s=_env_float("K3_PREVIEW_STREAM_STALL_S", 15.0, 5.0),
     )
     max_workers = _env_int("K3_HTTP_MAX_WORKERS", 32)
     return limiter, max_workers

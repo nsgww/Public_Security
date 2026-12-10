@@ -1044,7 +1044,6 @@
   var previewStreaming = false;
   var sourceDisconnectedView = false;
   var previewRetryTimer = null;
-  var previewStreamTimer = null;
   var previewLastRecoveryAt = 0;
   var detectionEnabled = localStorage.getItem("k3.detections") !== "0";
   var detectionData = null;
@@ -3010,12 +3009,6 @@
       encodeURIComponent(previewCamera) +
       "&token=" + encodeURIComponent(token) +
       "&t=" + Date.now();
-    clearTimeout(previewStreamTimer);
-    previewStreamTimer = setTimeout(function () {
-      if (previewStreaming && !sourceDisconnectedView && !document.hidden) {
-        startPreview(true);
-      }
-    }, 45000);
   }
 
   function recoverStalledPreview(source) {
@@ -3023,7 +3016,7 @@
         !previewStreaming) return;
     var previewFps = Number(source.preview_fps) || 0;
     var previewAgeMs = Number(source.preview_age_ms) || 0;
-    if (previewFps >= 0.2 && previewAgeMs <= 3500) return;
+    if (previewFps >= 0.2 && previewAgeMs <= 20000) return;
     var now = Date.now();
     if (now - previewLastRecoveryAt < 5000) return;
     previewLastRecoveryAt = now;

@@ -130,8 +130,8 @@ sudo bash deploy/install_rtsp_output.sh status
 编码器可通过环境变量覆盖：
 
 ```bash
-F01_RTSP_WIDTH=640
-F01_RTSP_HEIGHT=480
+F01_RTSP_WIDTH=1280
+F01_RTSP_HEIGHT=720
 F01_RTSP_FPS=10
 ```
 

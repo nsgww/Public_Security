@@ -17,6 +17,7 @@ import numpy as np
 from ..config.credentials import resolve_runtime_uri
 from ..domain import Frame
 from .base import FrameSource
+from .ffmpeg_log import FfmpegLogCapture
 
 _BACKOFF = (1, 2, 4, 8, 16, 30)
 
@@ -56,6 +57,7 @@ class RtspSource(FrameSource):
             "input_fps": None, "bitrate_kbps": None,
             "bitrate_measured_at": "",
         }
+        self._ffmpeg_log = FfmpegLogCapture(f"rtsp:{source_id}")
 
     def set_frame_sink(self, sink) -> None:
         """Receive decoded RGB bytes before they enter the analysis queue."""
@@ -69,7 +71,8 @@ class RtspSource(FrameSource):
     def _spawn(self) -> None:
         cmd = self.ffmpeg_command()
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, bufsize=0)
+                                      stderr=subprocess.PIPE, bufsize=0)
+        self._ffmpeg_log.attach(self._proc)
         self._q = queue.Queue(maxsize=1)
         self._reader = threading.Thread(
             target=self._reader_loop, args=(self._proc, self._q), daemon=True,
@@ -250,10 +253,12 @@ class RtspSource(FrameSource):
 
     def _close_proc(self) -> None:
         if self._proc is not None:
+            proc = self._proc
             try:
-                self._proc.kill()
+                proc.kill()
             except OSError:
                 pass
+            self._ffmpeg_log.close(proc)
             self._proc = None
         if self._reader is not None:
             self._reader.join(timeout=1)
@@ -270,6 +275,7 @@ class RtspSource(FrameSource):
                 "frame_age_ms": (
                     round((time.monotonic() - self._last_frame_at) * 1000, 1)
                     if self._last_frame_at else None),
+                "ffmpeg_log": self._ffmpeg_log.snapshot(),
                 **self._stream_info}
 
     def close(self) -> None:

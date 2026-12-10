@@ -28,8 +28,8 @@ def add_stream(server, mount_points, prefix: str, *,
     camera_id = os.environ.get(f"{prefix}_CAMERA_ID", default_camera)
     token = os.environ.get(f"{prefix}_PREVIEW_TOKEN", "demo-duty-token")
     mount = os.environ.get(f"{prefix}_RTSP_MOUNT", default_mount)
-    width = env_int(f"{prefix}_RTSP_WIDTH", 640)
-    height = env_int(f"{prefix}_RTSP_HEIGHT", 480)
+    width = env_int(f"{prefix}_RTSP_WIDTH", 1280)
+    height = env_int(f"{prefix}_RTSP_HEIGHT", 720)
     fps = env_int(f"{prefix}_RTSP_FPS", 10)
 
     preview_url = (
@@ -47,7 +47,9 @@ def add_stream(server, mount_points, prefix: str, *,
         f'! multipartdemux ! jpegdec '
         f'! videoconvert ! videoscale ! videorate '
         f'! video/x-raw,format=I420,width={width},height={height},framerate={fps}/1 '
-        f'! openh264enc ! h264parse config-interval=1 '
+        f'! openh264enc rate-control=bitrate bitrate=4000000 '
+        f'max-bitrate=4000000 complexity=0 gop-size=20 '
+        f'! h264parse config-interval=1 '
         f'! rtph264pay name=pay0 pt=96 config-interval=1 )'
     )
     factory.set_launch(pipeline)

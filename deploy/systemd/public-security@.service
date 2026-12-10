@@ -22,6 +22,8 @@ WorkingDirectory=/opt/Public_Security/%i_Public_Security
 
 Environment=PYTHONUNBUFFERED=1
 Environment=K3_PYTHON=/opt/envs/Public_Security/bin/python
+Environment=K3_PREVIEW_MAX_CLIENTS_PER_CAMERA=4
+Environment=K3_PREVIEW_MAX_CLIENTS=8
 EnvironmentFile=-/opt/Public_Security/deploy/%i.env
 
 ExecStart=/bin/bash /opt/Public_Security/%i_Public_Security/start.sh run

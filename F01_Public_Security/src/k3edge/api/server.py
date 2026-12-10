@@ -1372,15 +1372,15 @@ class _Handler(BaseHTTPRequestHandler):
     def _mjpeg_preview(self, camera_id: str, wait) -> None:
         boundary = b"frame"
         limiter = getattr(self.ctx, "preview_limiter", None)
-        max_duration = float(getattr(limiter, "max_duration_s", 60.0))
-        deadline = time.monotonic() + max_duration
+        stall_timeout = float(getattr(limiter, "stall_timeout_s", 15.0))
+        last_frame_at = time.monotonic()
         self.send_response(200)
         self.send_header(
             "Content-Type",
             "multipart/x-mixed-replace; boundary=frame")
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Accel-Buffering", "no")
-        self.send_header("X-Stream-Max-Age", str(int(max_duration)))
+        self.send_header("X-Stream-Idle-Timeout", str(int(stall_timeout)))
         self.send_header("Connection", "close")
         self.end_headers()
         self.close_connection = True
@@ -1390,11 +1390,20 @@ class _Handler(BaseHTTPRequestHandler):
             pass
         last_seq = 0
         try:
-            while time.monotonic() < deadline:
-                remain = max(0.1, deadline - time.monotonic())
-                item = wait(camera_id, last_seq, timeout=min(5.0, remain))
+            while True:
+                idle_s = time.monotonic() - last_frame_at
+                item = wait(
+                    camera_id, last_seq,
+                    timeout=min(5.0, max(0.1, stall_timeout - idle_s)))
                 if item is None:
+                    if time.monotonic() - last_frame_at >= stall_timeout:
+                        print(
+                            f"[preview] {camera_id} no new frame for "
+                            f"{stall_timeout:g}s; closing stream",
+                            flush=True)
+                        break
                     continue
+                last_frame_at = time.monotonic()
                 last_seq = int(item["seq"])
                 payload = item["payload"]
                 headers = (
@@ -1413,8 +1422,12 @@ class _Handler(BaseHTTPRequestHandler):
                 self.wfile.write(payload)
                 self.wfile.write(b"\r\n")
                 self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
+        except (BrokenPipeError, ConnectionResetError):
             pass
+        except (TimeoutError, OSError) as exc:
+            print(
+                f"[preview] {camera_id} stream error "
+                f"{type(exc).__name__}: {exc}", flush=True)
 
     def _sse(self) -> None:
         q = self.ctx.manager.subscribe()

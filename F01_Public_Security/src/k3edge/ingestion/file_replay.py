@@ -14,6 +14,7 @@ import numpy as np
 
 from ..domain import Frame
 from .base import FrameSource
+from .ffmpeg_log import FfmpegLogCapture
 
 
 def _probe(uri: str) -> tuple[int, int, float]:
@@ -54,6 +55,7 @@ class FileReplaySource(FrameSource):
         self._seq = 0
         self._dropped = 0
         self._last_frame_at = 0.0
+        self._ffmpeg_log = FfmpegLogCapture(f"file:{source_id}")
         self.can_retry = bool(loop)
 
     def set_frame_sink(self, callback) -> None:
@@ -87,7 +89,8 @@ class FileReplaySource(FrameSource):
                 "-pix_fmt", "rgb24", "-"]
         self._t0 = time.time()
         self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
-                                      stderr=subprocess.DEVNULL, bufsize=0)
+                                      stderr=subprocess.PIPE, bufsize=0)
+        self._ffmpeg_log.attach(self._proc)
         self._reader = threading.Thread(
             target=self._reader_loop, args=(self._proc, self._q),
             daemon=True, name=f"file-{self.source_id}")
@@ -203,6 +206,7 @@ class FileReplaySource(FrameSource):
             "frame_age_ms": (
                 round((now - self._last_frame_at) * 1000.0, 1)
                 if self._last_frame_at else None),
+            "ffmpeg_log": self._ffmpeg_log.snapshot(),
         }
 
     def close(self) -> None:
@@ -211,10 +215,12 @@ class FileReplaySource(FrameSource):
 
     def _close_proc(self) -> None:
         if self._proc is not None:
+            proc = self._proc
             try:
-                self._proc.kill()
+                proc.kill()
             except OSError:
                 pass
+            self._ffmpeg_log.close(proc)
             self._proc = None
         if self._reader is not None:
             self._reader.join(timeout=1.0)
