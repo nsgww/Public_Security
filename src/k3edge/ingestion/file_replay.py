@@ -200,6 +200,7 @@ class FileReplaySource(FrameSource):
         return {
             "camera_id": self.source_id,
             "state": state,
+            "loop": bool(self.loop),
             "fps": fps if state == "ok" else 0.0,
             "measured_fps": fps,
             "dropped_frames": self._dropped,

@@ -28,9 +28,10 @@ def add_stream(server, mount_points, prefix: str, *,
     camera_id = os.environ.get(f"{prefix}_CAMERA_ID", default_camera)
     token = os.environ.get(f"{prefix}_PREVIEW_TOKEN", "demo-duty-token")
     mount = os.environ.get(f"{prefix}_RTSP_MOUNT", default_mount)
-    width = env_int(f"{prefix}_RTSP_WIDTH", 1280)
-    height = env_int(f"{prefix}_RTSP_HEIGHT", 720)
-    fps = env_int(f"{prefix}_RTSP_FPS", 10)
+    width = env_int(f"{prefix}_RTSP_WIDTH", 1920)
+    height = env_int(f"{prefix}_RTSP_HEIGHT", 1080)
+    fps = env_int(f"{prefix}_RTSP_FPS", 15)
+    bitrate = env_int(f"{prefix}_RTSP_BITRATE", 6000000)
 
     preview_url = (
         f"http://{host}:{port}/api/preview/stream"
@@ -47,8 +48,8 @@ def add_stream(server, mount_points, prefix: str, *,
         f'! multipartdemux ! jpegdec '
         f'! videoconvert ! videoscale ! videorate '
         f'! video/x-raw,format=I420,width={width},height={height},framerate={fps}/1 '
-        f'! openh264enc rate-control=bitrate bitrate=4000000 '
-        f'max-bitrate=4000000 complexity=0 gop-size=20 '
+        f'! openh264enc rate-control=bitrate bitrate={bitrate} '
+        f'max-bitrate={bitrate} complexity=0 gop-size=30 '
         f'! h264parse config-interval=1 '
         f'! rtph264pay name=pay0 pt=96 config-interval=1 )'
     )

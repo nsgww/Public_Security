@@ -9,7 +9,9 @@ import json
 import mimetypes
 import os
 import queue
+import select
 import shutil
+import socket
 import threading
 import tempfile
 import time
@@ -1365,6 +1367,17 @@ class _Handler(BaseHTTPRequestHandler):
 
     # ---------------- SSE ----------------
 
+    def _preview_client_closed(self) -> bool:
+        try:
+            readable, _, _ = select.select([self.connection], [], [], 0)
+            if not readable:
+                return False
+            return self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (BlockingIOError, InterruptedError):
+            return False
+        except OSError:
+            return True
+
     def _mjpeg_preview(self, camera_id: str, wait) -> None:
         boundary = b"frame"
         limiter = getattr(self.ctx, "preview_limiter", None)
@@ -1387,10 +1400,12 @@ class _Handler(BaseHTTPRequestHandler):
         last_seq = 0
         try:
             while True:
+                if self._preview_client_closed():
+                    break
                 idle_s = time.monotonic() - last_frame_at
                 item = wait(
                     camera_id, last_seq,
-                    timeout=min(5.0, max(0.1, stall_timeout - idle_s)))
+                    timeout=min(1.0, max(0.1, stall_timeout - idle_s)))
                 if item is None:
                     if time.monotonic() - last_frame_at >= stall_timeout:
                         print(

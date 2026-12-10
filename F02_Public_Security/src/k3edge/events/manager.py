@@ -18,7 +18,7 @@ from urllib.parse import urlsplit, urlunsplit
 
 from ..domain import Event, EventStage, iso_from_ts
 from ..rules.engine import RuleHit
-from .evidence import save_snapshot
+from .evidence import cleanup_partial_snapshots, save_snapshot
 from .privacy import protect_privacy
 from .store import EventStore
 
@@ -112,6 +112,10 @@ class EventManager:
         """Check indexed evidence files and digests once during startup."""
         root = os.path.realpath(self.evidence_dir)
         os.makedirs(root, exist_ok=True)
+        removed = cleanup_partial_snapshots(root)
+        if removed and self._audit is not None:
+            self._audit.log(
+                "evidence", "partial_snapshot_cleanup", removed=removed)
         checked_at = datetime.now().astimezone().isoformat(
             timespec="milliseconds")
         for ev in self.store.all_events():

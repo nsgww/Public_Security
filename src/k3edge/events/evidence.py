@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import tempfile
 
 
 def save_snapshot(image, evidence_dir: str, event_id: str, tag: str = "snap") -> tuple[str, str]:
@@ -17,9 +18,36 @@ def save_snapshot(image, evidence_dir: str, event_id: str, tag: str = "snap") ->
     path = os.path.join(evidence_dir, f"{event_id}.{tag}.ppm")
     h, w = image.shape[0], image.shape[1]
     header = f"P6\n{w} {h}\n255\n".encode("ascii")
-    with open(path, "wb") as f:
-        f.write(header)
-        f.write(image.tobytes())
+    handle, temp_path = tempfile.mkstemp(
+        prefix=f".{event_id}.{tag}.", suffix=".tmp", dir=evidence_dir)
+    try:
+        with os.fdopen(handle, "wb") as f:
+            f.write(header)
+            f.write(image.tobytes())
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp_path, path)
+    except Exception:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
+        raise
     with open(path, "rb") as f:
         digest = hashlib.sha256(f.read()).hexdigest()
     return path, digest
+
+
+def cleanup_partial_snapshots(evidence_dir: str) -> int:
+    removed = 0
+    if not os.path.isdir(evidence_dir):
+        return removed
+    for name in os.listdir(evidence_dir):
+        if not (name.startswith(".") and name.endswith(".tmp")):
+            continue
+        try:
+            os.unlink(os.path.join(evidence_dir, name))
+            removed += 1
+        except OSError:
+            pass
+    return removed

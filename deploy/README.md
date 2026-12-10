@@ -130,9 +130,10 @@ sudo bash deploy/install_rtsp_output.sh status
 编码器可通过环境变量覆盖：
 
 ```bash
-F01_RTSP_WIDTH=1280
-F01_RTSP_HEIGHT=720
-F01_RTSP_FPS=10
+F01_RTSP_WIDTH=1920
+F01_RTSP_HEIGHT=1080
+F01_RTSP_FPS=15
+F01_RTSP_BITRATE=6000000
 ```
 
 输出统一进 journal，按 `SyslogIdentifier=public-security-<实例>` 区分。

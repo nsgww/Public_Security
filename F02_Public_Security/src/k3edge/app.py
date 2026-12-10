@@ -40,6 +40,7 @@ from .events import (
 from .events.main_stream import DualStreamClipRecorder
 from .events.privacy import protect_privacy
 from .ingestion.base import FrameSource
+from .ingestion.continuous import ContinuousVideoSource
 from .ingestion.disconnected import DisconnectedSource
 from .ingestion.quality import VideoQualityMonitor
 from .ingestion.synthetic import SyntheticSource
@@ -218,12 +219,35 @@ class EdgeApp:
             "K3_PREVIEW_MAX_HEIGHT", "480"))
         preview_quality = int(os.environ.get(
             "K3_PREVIEW_JPEG_QUALITY", "72"))
+        continuous_enabled = str(os.environ.get(
+            "K3_CONTINUOUS_PREVIEW", "1")).lower() not in (
+                "0", "false", "no", "off")
+        continuous_fps = float(os.environ.get(
+            "K3_CONTINUOUS_PREVIEW_FPS", "15"))
+        continuous_max_width = int(os.environ.get(
+            "K3_CONTINUOUS_PREVIEW_MAX_WIDTH", "0"))
+        continuous_max_height = int(os.environ.get(
+            "K3_CONTINUOUS_PREVIEW_MAX_HEIGHT", "1080"))
+        continuous_quality = int(os.environ.get(
+            "K3_CONTINUOUS_PREVIEW_JPEG_QUALITY", "75"))
+        continuous_allow_same = str(os.environ.get(
+            "K3_CONTINUOUS_PREVIEW_ALLOW_SAME_STREAM", "0")).lower() in (
+                "1", "true", "yes", "on")
         self.preview = PreviewStore(
             max_fps=preview_fps, max_width=preview_max_width,
             max_height=preview_max_height, jpeg_quality=preview_quality)
         self.overlay_preview = PreviewStore(
-            max_fps=preview_fps, max_width=preview_max_width,
-            max_height=preview_max_height, jpeg_quality=preview_quality)
+            max_fps=continuous_fps, max_width=continuous_max_width,
+            max_height=continuous_max_height,
+            jpeg_quality=continuous_quality)
+        self._continuous_enabled = continuous_enabled
+        self._continuous_fps = continuous_fps
+        self._continuous_max_width = continuous_max_width
+        self._continuous_max_height = continuous_max_height
+        self._continuous_allow_same_stream = continuous_allow_same
+        self._continuous_sources: dict[str, ContinuousVideoSource] = {}
+        self._continuous_lock = threading.RLock()
+        self._overlay_state: dict[str, tuple] = {}
         self._overlay_clients: dict[str, int] = {}
         self._overlay_lock = threading.RLock()
 
@@ -356,6 +380,7 @@ class EdgeApp:
                 "_pose_sample_count": {},
             }
             self._pipes.append(pipe)
+            self._restart_continuous_preview(cam)
 
     # ---------------- 组装细节 ----------------
 
@@ -453,6 +478,10 @@ class EdgeApp:
             else:
                 source.update(self._det_stats.get(camera_id, {}))
             source.update(self.preview.stats(camera_id))
+            source["overlay_preview"] = (
+                self.overlay_preview.stats(camera_id))
+            source["continuous_preview"] = (
+                self._continuous_preview_status(camera_id))
         return snapshot
 
     def detections_for_camera(self, camera_id: str = "") -> dict:
@@ -503,6 +532,7 @@ class EdgeApp:
         self.overlay_preview.clear(camera_id)
         with self._detection_lock:
             self._latest_detections.pop(camera_id, None)
+            self._overlay_state.pop(camera_id, None)
         self._det_stats[camera_id] = {
             "detections_last": 0,
             "person_count": 0,
@@ -513,6 +543,127 @@ class EdgeApp:
             "inference_error": "",
             "detected_at": "",
         }
+
+    def _continuous_spec(self, camera) -> dict | None:
+        if not self._continuous_enabled or camera.source == "none":
+            return None
+        if camera.source == "file":
+            return {
+                "uri": camera.uri,
+                "width": camera.width,
+                "height": camera.height,
+                "loop": True,
+            }
+        if camera.source != "rtsp":
+            return None
+        stream = dict(camera.record_stream or {})
+        if not stream.get("uri"):
+            stream = dict(camera.inference_stream or {})
+        uri = str(stream.get("uri") or camera.uri)
+        if not uri:
+            return None
+        ref = str(stream.get("credential_ref") or camera.credential_ref)
+        stream_uri = resolve_uri(uri, ref, self.credentials)
+        inference = dict(camera.inference_stream or {})
+        inference_uri = str(inference.get("uri") or camera.uri)
+        if inference_uri:
+            inference_ref = str(
+                inference.get("credential_ref") or camera.credential_ref)
+            resolved_inference = resolve_uri(
+                inference_uri, inference_ref, self.credentials)
+            if (stream_uri == resolved_inference
+                    and not self._continuous_allow_same_stream):
+                return None
+        return {
+            "uri": stream_uri,
+            "width": int(stream.get("width", camera.width) or camera.width),
+            "height": int(
+                stream.get("height", camera.height) or camera.height),
+            "loop": False,
+        }
+
+    def _restart_continuous_preview(self, camera) -> None:
+        camera_id = camera.camera_id
+        with self._continuous_lock:
+            old = self._continuous_sources.pop(camera_id, None)
+            if old is not None:
+                old.stop()
+            spec = self._continuous_spec(camera)
+            if spec is None:
+                return
+            source = ContinuousVideoSource(
+                camera_id, str(spec["uri"]), fps=self._continuous_fps,
+                max_width=self._continuous_max_width,
+                max_height=self._continuous_max_height,
+                source_width=int(spec["width"]),
+                source_height=int(spec["height"]),
+                loop=bool(spec["loop"]))
+            source.set_frame_sink(
+                lambda image, cid=camera_id:
+                self._submit_continuous_overlay(cid, image))
+            self._continuous_sources[camera_id] = source
+            source.start()
+            self.audit.log(
+                "video", "continuous_preview_start", camera=camera_id,
+                fps=self._continuous_fps,
+                width=source.width or int(spec["width"]),
+                height=source.height or int(spec["height"]))
+
+    def _stop_all_continuous_previews(self) -> None:
+        with self._continuous_lock:
+            sources = list(self._continuous_sources.values())
+            self._continuous_sources.clear()
+        for source in sources:
+            try:
+                source.stop()
+            except Exception:
+                pass
+
+    def _continuous_preview_status(self, camera_id: str) -> dict:
+        with self._continuous_lock:
+            source = self._continuous_sources.get(camera_id)
+        if source is None:
+            return {
+                "enabled": bool(self._continuous_enabled),
+                "state": "disabled" if not self._continuous_enabled
+                else "not_configured",
+            }
+        return source.status()
+
+    def _continuous_preview_ready(self, camera_id: str) -> bool:
+        status = self._continuous_preview_status(camera_id)
+        return (
+            status.get("state") == "ok" and
+            float(status.get("fps") or 0.0) >= 1.0
+        )
+
+    def _submit_continuous_overlay(self, camera_id: str, image) -> None:
+        if not self.preview_overlay_active(camera_id):
+            return
+        now = time.monotonic()
+        with self._detection_lock:
+            state = self._overlay_state.get(camera_id)
+            if state is None:
+                labels = []
+                privacy = []
+                inference_ms = 0.0
+            else:
+                sampled_at, label_items, privacy_items, inference_ms = state
+                age_s = max(0.0, now - sampled_at)
+                labels = list(label_items) if age_s <= 2.5 else []
+                privacy = (
+                    list(label_items) + list(privacy_items)
+                    if age_s <= 5.0 else [])
+        try:
+            clear_frame = np.asarray(image)
+            if privacy:
+                clear_frame, _ = protect_privacy(
+                    clear_frame, privacy, policy="balanced")
+            annotated = annotate_detections(
+                clear_frame, labels, inference_ms)
+            self.overlay_preview.submit_image(camera_id, annotated)
+        except Exception:
+            pass
 
     def _apply_f01_exclusions(
             self, camera_id: str, detections: list[Detection]
@@ -1348,6 +1499,7 @@ class EdgeApp:
             except Exception:
                 pass
             self._reset_camera_runtime(camera_id)
+            self._restart_continuous_preview(camera)
             self.health.update_source(new_source.status())
         record = dict(camera.record_stream or {})
         if camera.source == "rtsp" and record.get("uri"):
@@ -1426,6 +1578,7 @@ class EdgeApp:
         old_detector = self.detector
         old_gate = self.gate
         candidate = load_for_hot_reload(Path(self.config_path))
+        self._stop_all_continuous_previews()
         if candidate.site_id != old_site.site_id:
             raise ValueError("site_id 不能修改")
 
@@ -1481,6 +1634,7 @@ class EdgeApp:
                     "_pose_sample_count": {},
                 }
                 self._pipes.append(pipe)
+                self._restart_continuous_preview(camera)
                 self.health.update_source(source.status())
                 record = dict(camera.record_stream or {})
                 if camera.source == "rtsp" and record.get("uri"):
@@ -1833,11 +1987,15 @@ class EdgeApp:
                 ],
                 "_monotonic": time.monotonic(),
             }
+            self._overlay_state[camera_id] = (
+                time.monotonic(), tuple(visible_dets),
+                tuple(privacy_regions), inference_ms)
         annotated = annotate_detections(
             privacy_frame, visible_dets, inference_ms)
-        if self.preview_overlay_active(camera_id):
+        if (self.preview_overlay_active(camera_id)
+                and not self._continuous_preview_ready(camera_id)):
             self.overlay_preview.submit_image(camera_id, annotated)
-        self.preview.submit_image(camera_id, annotated)
+        self.preview.submit_image(camera_id, privacy_frame)
         include_coasting = any(
             scenario.scenario == "F02"
             for scenario, _ in pipe["rules"])
@@ -1921,6 +2079,7 @@ class EdgeApp:
         return stats
 
     def close(self) -> None:
+        self._stop_all_continuous_previews()
         self.privacy_detector.close()
         self.replays.close()
         self.gate.close()

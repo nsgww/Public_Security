@@ -24,6 +24,10 @@ Environment=PYTHONUNBUFFERED=1
 Environment=K3_PYTHON=/opt/envs/Public_Security/bin/python
 Environment=K3_PREVIEW_MAX_CLIENTS_PER_CAMERA=4
 Environment=K3_PREVIEW_MAX_CLIENTS=8
+Environment=K3_CONTINUOUS_PREVIEW=1
+Environment=K3_CONTINUOUS_PREVIEW_FPS=15
+Environment=K3_CONTINUOUS_PREVIEW_MAX_HEIGHT=1080
+Environment=K3_CONTINUOUS_PREVIEW_ALLOW_SAME_STREAM=0
 EnvironmentFile=-/opt/Public_Security/deploy/%i.env
 
 ExecStart=/bin/bash /opt/Public_Security/%i_Public_Security/start.sh run
