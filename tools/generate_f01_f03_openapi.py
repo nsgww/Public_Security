@@ -238,7 +238,7 @@ def add_video_and_device(paths, code, prefix):
         "上传离线测试视频", tag,
         description="需要 config/admin；最大 512 MiB。",
         parameters=[header("X-Filename", "文件名", required=True)],
-        request_body=binary_body("视频文件", 512 * 1024 * 1024),
+        request_body=binary_body("视频文件", 513 * 1024 * 1024),
         responses=standard_responses(
             success("UploadResponse"), server_error=True)))
     add(paths, f"{prefix}/onvif/discover", "get", operation(

@@ -15,7 +15,7 @@ from .credentials import migrate_legacy_source, redact_uri
 _LOCK = threading.Lock()
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".flv", ".wmv", ".m4v",
                     ".ts", ".mpg", ".mpeg"}
-MAX_VIDEO_BYTES = 512 * 1024 * 1024
+MAX_VIDEO_BYTES = 513 * 1024 * 1024
 
 
 def source_override_path(config_path: str) -> Path:
