@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import mimetypes
 import os
 import queue
@@ -18,7 +19,7 @@ import time
 import zipfile
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 from urllib.parse import parse_qs, urlparse, urlsplit, urlunsplit
 
 from ..config import approvals, imports
@@ -26,7 +27,8 @@ from ..config.sources import MAX_VIDEO_BYTES, safe_video_path
 from ..config.templates import (
     apply_template, copy_scenario_config, list_templates, template_detail)
 from ..config.versions import (
-    get_current_payload, get_draft, list_versions, publish, rollback, save_draft)
+    config_transaction, get_current_payload, get_draft, list_versions, publish,
+    restore_config_state, rollback, save_draft, snapshot_config_state)
 from ..platform.auth import AuthError
 from .runtime_guard import (
     BoundedThreadingHTTPServer, configured_guards, with_runtime_metrics)
@@ -215,8 +217,16 @@ class _Handler(BaseHTTPRequestHandler):
             tail = path.name[len(event_id) + 1:-len(suffix)]
             if tail:
                 stage = tail
+            parts = stage.rsplit(".", 1)
+            variant = parts[1] if len(parts) == 2 and parts[1] in (
+                "raw", "privacy") else "privacy"
+            if variant != "privacy":
+                stage = parts[0]
+            elif len(parts) == 2 and parts[1] == "privacy":
+                stage = parts[0]
             found.append({
                 "stage": stage,
+                "variant": variant,
                 "kind": kind,
                 "status": "ready",
                 "path": str(path),
@@ -225,13 +235,41 @@ class _Handler(BaseHTTPRequestHandler):
         return found
 
     def _event_evidence_items(self, event) -> list[dict]:
-        items = list(event.detail.get("evidence", []) or [])
-        have = {item.get("stage") for item in items}
+        items = [
+            self._normalize_evidence(event.event_id, item)
+            for item in list(event.detail.get("evidence", []) or [])
+            if isinstance(item, dict)
+        ]
+        have = {
+            (item.get("stage"), item.get("variant"), item.get("kind"))
+            for item in items
+        }
         for item in self._disk_evidence(event_id=event.event_id):
-            if item.get("stage") not in have:
+            item = self._normalize_evidence(event.event_id, item)
+            key = (item.get("stage"), item.get("variant"), item.get("kind"))
+            if key not in have:
                 items.append(item)
-                have.add(item.get("stage"))
+                have.add(key)
         return items
+
+    @staticmethod
+    def _normalize_evidence(event_id: str, item: dict) -> dict:
+        result = dict(item)
+        result["variant"] = str(result.get("variant") or "privacy")
+        default_status = "ready" if result.get("path") else "pending"
+        status = str(result.get("status") or default_status).lower()
+        result["status"] = (
+            status if status in ("pending", "ready", "truncated", "missing")
+            else "missing" if status in (
+                "failed", "disabled", "corrupt", "unverified", "error")
+            else "pending")
+        if not result.get("evidence_id"):
+            seed = "\0".join((
+                event_id, str(result.get("stage") or "primary"),
+                result["variant"], str(result.get("kind") or "snapshot")))
+            result["evidence_id"] = (
+                "evd_" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:24])
+        return result
 
     def _event_with_evidence(self, event) -> dict:
         data = event.to_dict()
@@ -277,16 +315,63 @@ class _Handler(BaseHTTPRequestHandler):
             self._err("E_NOT_FOUND", "event_not_found", 404)
             return
         stage = qs.get("stage", [""])[0]
+        evidence_id = qs.get("evidence_id", [""])[0]
+        variant = qs.get("variant", ["privacy"])[0].lower() or "privacy"
+        if variant not in ("privacy", "raw"):
+            self._err("E_BAD_REQUEST", "invalid_evidence_variant", 400)
+            return
+        if variant == "raw" and actor != "admin":
+            self._err("E_FORBIDDEN", "raw_evidence_requires_admin", 403)
+            return
+        items = [
+            item for item in self._event_evidence_items(ev)
+            if item.get("variant", "privacy") == variant
+        ]
+        if not stage and not evidence_id:
+            clips = []
+            for item in items:
+                if item.get("kind") != "clip":
+                    continue
+                public = {
+                    key: item[key] for key in (
+                        "evidence_id", "variant", "stage", "kind", "status",
+                        "sha256", "start_offset_s", "end_offset_s",
+                        "start", "end", "actual_start", "actual_end",
+                        "start_iso", "end_iso", "actual_start_iso",
+                        "actual_end_iso", "source_uri", "privacy_processed",
+                        "privacy_applied", "duration_s", "truncated", "error")
+                    if key in item
+                }
+                public["url"] = (
+                    f"/api/events/{quote(event_id, safe='')}/evidence?"
+                    f"evidence_id={quote(str(item['evidence_id']), safe='')}"
+                    f"&variant={variant}")
+                public["reason_required"] = True
+                clips.append(public)
+            quality = (
+                "ok" if clips and all(
+                    item.get("status") == "ready" for item in clips)
+                else "degraded"
+            )
+            self._ok({
+                "event_id": event_id,
+                "clips": clips,
+                "quality": quality,
+                "event_quality": dict(ev.quality or {}),
+                "reason_required": True,
+                "usage": "append &reason=<actual_reason> to clip url",
+            })
+            return
         reason = qs.get("reason", [""])[0].strip()
         if not reason:
             self._err("E_REASON_REQUIRED", "evidence_view_reason_required", 400)
             return
-        item = next((entry for entry in ev.detail.get("evidence", [])
-                     if entry.get("stage") == stage), None)
-        if item is None:
-            item = next((entry for entry in self._disk_evidence(event_id)
-                         if entry.get("stage") == stage), None)
-        if item is not None and not self._privacy_verified(item):
+        item = next((
+            entry for entry in items
+            if (evidence_id and entry.get("evidence_id") == evidence_id)
+            or (not evidence_id and entry.get("stage") == stage)), None)
+        if (variant == "privacy" and item is not None
+                and not self._privacy_verified(item)):
             self._err(
                 "E_PRIVACY_NOT_VERIFIED", "privacy_not_verified", 409)
             return
@@ -296,7 +381,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if self.ctx.audit is not None:
             self.ctx.audit.log(actor, "evidence_view", event_id=event_id,
-                               stage=stage, reason=reason)
+                               stage=item.get("stage"), reason=reason,
+                               evidence_id=item.get("evidence_id"),
+                               variant=variant)
         content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
         self.send_response(200)
         self.send_header("Content-Type", content_type)
@@ -306,13 +393,25 @@ class _Handler(BaseHTTPRequestHandler):
         with path.open("rb") as stream:
             shutil.copyfileobj(stream, self.wfile)
 
-    def _event_export(self, event_id: str) -> None:
+    def _event_export(self, event_id: str, qs: dict) -> None:
         actor = self._require_any_role()
         if actor is None:
             return
         ev = self.ctx.store.get(event_id)
         if ev is None:
             self._err("E_NOT_FOUND", "event_not_found", 404)
+            return
+        reason = qs.get("reason", [""])[0].strip()
+        if not reason:
+            self._err(
+                "E_REASON_REQUIRED", "evidence_export_reason_required", 400)
+            return
+        variant = qs.get("variant", ["privacy"])[0].lower() or "privacy"
+        if variant not in ("privacy", "raw"):
+            self._err("E_BAD_REQUEST", "invalid_evidence_variant", 400)
+            return
+        if variant == "raw" and actor != "admin":
+            self._err("E_FORBIDDEN", "raw_evidence_requires_admin", 403)
             return
 
         evidence_files = []
@@ -323,7 +422,9 @@ class _Handler(BaseHTTPRequestHandler):
                 "E_EVIDENCE_NOT_FOUND", "evidence_not_found", 404)
             return
         for index, item in enumerate(evidence_items, start=1):
-            if not self._privacy_verified(item):
+            if item.get("variant", "privacy") != variant:
+                continue
+            if variant == "privacy" and not self._privacy_verified(item):
                 continue
             path = self._evidence_path(item)
             if path is None:
@@ -331,7 +432,9 @@ class _Handler(BaseHTTPRequestHandler):
             archive_path = f"evidence/{index:02d}_{path.name}"
             exported = {
                 key: item[key] for key in (
-                    "stage", "kind", "status", "error", "sha256",
+                    "evidence_id", "variant", "stage", "kind", "status",
+                    "error", "sha256", "start_offset_s", "end_offset_s",
+                    "start", "end", "actual_start", "actual_end",
                     "duration_s", "truncated", "start_iso", "end_iso",
                     "actual_start_iso", "actual_end_iso", "source_uri",
                     "privacy_processed", "privacy_applied")
@@ -344,15 +447,20 @@ class _Handler(BaseHTTPRequestHandler):
             evidence_paths.append(path)
 
         if not evidence_files:
-            self._err(
-                "E_PRIVACY_NOT_VERIFIED", "privacy_not_verified", 409)
+            if variant == "raw":
+                self._err(
+                    "E_EVIDENCE_NOT_FOUND", "raw_evidence_not_found", 404)
+            else:
+                self._err(
+                    "E_PRIVACY_NOT_VERIFIED", "privacy_not_verified", 409)
             return
         event_data = ev.to_dict()
         event_data["evidence_ref"] = ""
         event_evidence = [
             evidence for evidence in
             event_data.get("detail", {}).get("evidence", [])
-            if self._privacy_verified(evidence)
+            if evidence.get("variant", "privacy") == variant
+            if variant == "raw" or self._privacy_verified(evidence)
         ]
         event_data.setdefault("detail", {})["evidence"] = event_evidence
         for evidence in event_evidence:
@@ -360,6 +468,8 @@ class _Handler(BaseHTTPRequestHandler):
         metadata = {
             "event": event_data,
             "evidence_files": evidence_files,
+            "export_reason": reason,
+            "variant": variant,
         }
         with tempfile.SpooledTemporaryFile(max_size=10 * 1024 * 1024,
                                            mode="w+b") as archive:
@@ -373,7 +483,8 @@ class _Handler(BaseHTTPRequestHandler):
             archive.seek(0)
             if self.ctx.audit is not None:
                 self.ctx.audit.log(actor, "evidence_export", event_id=event_id,
-                                   evidence_count=len(evidence_files))
+                                   evidence_count=len(evidence_files),
+                                   reason=reason, variant=variant)
             self.send_response(200)
             self.send_header("Content-Type", "application/zip")
             self.send_header("Content-Length", str(size))
@@ -562,7 +673,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         if path.startswith("/api/events/") and path.endswith("/export"):
             event_id = path[len("/api/events/"):-len("/export")].strip("/")
-            self._event_export(event_id)
+            self._event_export(event_id, qs)
             return
         if path.startswith("/api/events/") and path.endswith("/notifications"):
             if self._require_any_role() is None:
@@ -1332,37 +1443,63 @@ class _Handler(BaseHTTPRequestHandler):
             self._err("E_CONFIG_NOT_READY", "config_path_not_available", 404)
             return
         body = self._body()
+        operator = str(body.get("operator", "")).strip()
         try:
             if action == "publish":
                 approval_id = str(body.get("approval_id", "")).strip()
                 if not approval_id:
                     raise ValueError("approval_id_required")
-                approval = approvals.consume(
-                    self.ctx.config_path, approval_id, role)
-                data = publish(self.ctx.config_path, role)
-                data["approval_id"] = approval["approval_id"]
-                if self.ctx.config_reload and not data.get("idempotent"):
-                    self.ctx.config_reload(role)
+                with config_transaction():
+                    data = approvals.idempotent_result(
+                        self.ctx.config_path, approval_id)
+                    if data is None:
+                        approval = approvals.validate(
+                            self.ctx.config_path, approval_id)
+                        snapshot = snapshot_config_state(self.ctx.config_path)
+                        try:
+                            data = publish(self.ctx.config_path, role)
+                            data["approval_id"] = approval["approval_id"]
+                            if self.ctx.config_reload:
+                                self.ctx.config_reload(role)
+                            approvals.consume_success(
+                                self.ctx.config_path, approval_id, role,
+                                approval["draft_sha256"], data)
+                        except Exception:
+                            restore_config_state(
+                                self.ctx.config_path, snapshot)
+                            if self.ctx.config_reload:
+                                self.ctx.config_reload(role)
+                            raise
             else:
                 version = str(body.get("version", ""))
                 if not version:
                     raise ValueError("version_required")
-                data = rollback(self.ctx.config_path, role, version)
-                if self.ctx.config_reload and not data.get("idempotent"):
-                    self.ctx.config_reload(role)
-        except (ValueError, OSError, TypeError) as exc:
+                with config_transaction():
+                    snapshot = snapshot_config_state(self.ctx.config_path)
+                    try:
+                        data = rollback(self.ctx.config_path, role, version)
+                        if self.ctx.config_reload:
+                            self.ctx.config_reload(role)
+                    except Exception:
+                        restore_config_state(self.ctx.config_path, snapshot)
+                        if self.ctx.config_reload:
+                            self.ctx.config_reload(role)
+                        raise
+        except Exception as exc:
             message = str(exc)
             conflict = action == "publish" and any(
                 word in message for word in (
                     "not_approved", "changed_since", "approval_not_found"))
             self.ctx.audit.log(
                 role, f"config_{action}_failed",
-                config_path=self.ctx.config_path, error=message)
+                config_path=self.ctx.config_path, role=role,
+                operator=operator, error=message)
             self._err("E_CONFIG_CONFLICT" if conflict else "E_CONFIG_ACTION",
                       message, 409 if conflict else 400)
             return
         self.ctx.audit.log(role, f"config_{action}",
-                       config_path=self.ctx.config_path, **data)
+                       config_path=self.ctx.config_path, role=role,
+                       operator=operator, **data)
         self._ok(data)
 
     # ---------------- SSE ----------------

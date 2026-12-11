@@ -26,7 +26,8 @@ from ..config.sources import MAX_VIDEO_BYTES, safe_video_path
 from ..config.templates import (
     apply_template, copy_scenario_config, list_templates, template_detail)
 from ..config.versions import (
-    get_current_payload, get_draft, list_versions, publish, rollback, save_draft)
+    config_transaction, get_current_payload, get_draft, list_versions, publish,
+    restore_config_state, rollback, save_draft, snapshot_config_state)
 from ..events.evidence import ppm_to_png
 from ..platform.auth import AuthError
 from .runtime_guard import (
@@ -1336,37 +1337,63 @@ class _Handler(BaseHTTPRequestHandler):
             self._err("E_CONFIG_NOT_READY", "config_path_not_available", 404)
             return
         body = self._body()
+        operator = str(body.get("operator", "")).strip()
         try:
             if action == "publish":
                 approval_id = str(body.get("approval_id", "")).strip()
                 if not approval_id:
                     raise ValueError("approval_id_required")
-                approval = approvals.consume(
-                    self.ctx.config_path, approval_id, role)
-                data = publish(self.ctx.config_path, role)
-                data["approval_id"] = approval["approval_id"]
-                if self.ctx.config_reload and not data.get("idempotent"):
-                    self.ctx.config_reload(role)
+                with config_transaction():
+                    data = approvals.idempotent_result(
+                        self.ctx.config_path, approval_id)
+                    if data is None:
+                        approval = approvals.validate(
+                            self.ctx.config_path, approval_id)
+                        snapshot = snapshot_config_state(self.ctx.config_path)
+                        try:
+                            data = publish(self.ctx.config_path, role)
+                            data["approval_id"] = approval["approval_id"]
+                            if self.ctx.config_reload:
+                                self.ctx.config_reload(role)
+                            approvals.consume_success(
+                                self.ctx.config_path, approval_id, role,
+                                approval["draft_sha256"], data)
+                        except Exception:
+                            restore_config_state(
+                                self.ctx.config_path, snapshot)
+                            if self.ctx.config_reload:
+                                self.ctx.config_reload(role)
+                            raise
             else:
                 version = str(body.get("version", ""))
                 if not version:
                     raise ValueError("version_required")
-                data = rollback(self.ctx.config_path, role, version)
-                if self.ctx.config_reload and not data.get("idempotent"):
-                    self.ctx.config_reload(role)
-        except (ValueError, OSError, TypeError) as exc:
+                with config_transaction():
+                    snapshot = snapshot_config_state(self.ctx.config_path)
+                    try:
+                        data = rollback(self.ctx.config_path, role, version)
+                        if self.ctx.config_reload:
+                            self.ctx.config_reload(role)
+                    except Exception:
+                        restore_config_state(self.ctx.config_path, snapshot)
+                        if self.ctx.config_reload:
+                            self.ctx.config_reload(role)
+                        raise
+        except Exception as exc:
             message = str(exc)
             conflict = action == "publish" and any(
                 word in message for word in (
                     "not_approved", "changed_since", "approval_not_found"))
             self.ctx.audit.log(
                 role, f"config_{action}_failed",
-                config_path=self.ctx.config_path, error=message)
+                config_path=self.ctx.config_path, role=role,
+                operator=operator, error=message)
             self._err("E_CONFIG_CONFLICT" if conflict else "E_CONFIG_ACTION",
                       message, 409 if conflict else 400)
             return
         self.ctx.audit.log(role, f"config_{action}",
-                       config_path=self.ctx.config_path, **data)
+                       config_path=self.ctx.config_path, role=role,
+                       operator=operator, **data)
         self._ok(data)
 
     # ---------------- SSE ----------------

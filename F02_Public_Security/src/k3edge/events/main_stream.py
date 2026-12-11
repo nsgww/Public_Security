@@ -212,7 +212,7 @@ class EventClipAssembler:
         self._lock = threading.Lock()
 
     def assemble(self, event_id: str, event_wall_ts: float,
-                 clock_status: dict | None = None) -> dict:
+                 clock_status: dict | None = None, tag: str = "new") -> dict:
         try:
             event_id = _safe_leaf(event_id)
         except ValueError:
@@ -228,16 +228,37 @@ class EventClipAssembler:
         if not segments:
             return {"ok": False, "reason": "main_stream_unavailable",
                     "window": [start, end]}
+        available = sorted(
+            (s for s in segments if Path(s.path).is_file()),
+            key=lambda segment: (segment.start_ts, segment.end_ts))
         missing = [s.path for s in segments if not Path(s.path).is_file()]
-        if missing:
-            return {"ok": False, "reason": "segment_missing", "missing": missing}
+        if not available:
+            return {"ok": False, "reason": "segment_missing",
+                    "missing": missing, "window": [start, end]}
+        tolerance = 0.05
+        actual_start = min(s.start_ts for s in available)
+        actual_end = max(s.end_ts for s in available)
+        temporal_gaps = []
+        covered_until = available[0].end_ts
+        for segment in available[1:]:
+            if segment.start_ts > covered_until + tolerance:
+                temporal_gaps.append([covered_until, segment.start_ts])
+            covered_until = max(covered_until, segment.end_ts)
+        complete = (
+            not missing
+            and actual_start <= start + tolerance
+            and actual_end >= end - tolerance
+            and not temporal_gaps)
         with self._lock:
             self.root.mkdir(parents=True, exist_ok=True)
-            output = (self.root / f"{event_id}.main.mp4").resolve()
-            listing = (self.root / f".{event_id}.concat.txt").resolve()
+            tag = _safe_leaf(tag)
+            output = (
+                self.root / f"{event_id}.{tag}.raw.mp4").resolve()
+            listing = (
+                self.root / f".{event_id}.{tag}.raw.concat.txt").resolve()
             try:
                 lines = ["file " + self._quote_concat(Path(s.path).resolve())
-                         for s in segments]
+                         for s in available]
                 listing.write_text("\n".join(lines) + "\n", encoding="utf-8")
                 cmd = [self.ffmpeg, "-nostdin", "-y", "-v", "error",
                        "-f", "concat", "-safe", "0", "-i", str(listing),
@@ -247,7 +268,10 @@ class EventClipAssembler:
                     return {"ok": False, "reason": "concat_failed",
                             "returncode": result.returncode}
                 return {"ok": True, "path": str(output),
-                        "segments": len(segments), "window": [start, end]}
+                        "segments": len(available), "window": [start, end],
+                        "actual": [actual_start, actual_end],
+                        "status": "ready" if complete else "truncated",
+                        "missing": missing, "gaps": temporal_gaps}
             except (OSError, subprocess.TimeoutExpired) as exc:
                 return {"ok": False, "reason": f"concat_error:{type(exc).__name__}"}
             finally:
@@ -284,7 +308,7 @@ def _public_uri(uri: str) -> str:
 
 
 class DualStreamClipRecorder:
-    """Route evidence jobs to main-stream segments, with inference fallback."""
+    """每个任务生成 privacy fallback，并在可用时生成 raw 主码流证据。"""
 
     def __init__(self, evidence_dir: str, fallback=None,
                  pre_s: float = 10.0, post_s: float = 20.0,
@@ -331,8 +355,7 @@ class DualStreamClipRecorder:
         result["clock"] = (
             aligner.snapshot() if aligner is not None else {
                 "calibrated": False, "within_limit": False})
-        result["evidence_route"] = (
-            "fallback" if self.privacy_evidence else "main_stream")
+        result["evidence_route"] = "privacy_and_raw"
         return result
 
     def remove_camera(self, camera_id: str) -> None:
@@ -344,20 +367,27 @@ class DualStreamClipRecorder:
     def submit(self, camera_id: str, event_id: str, tag: str, fps: float,
                trigger_ts: float | None = None, done_cb=None,
                source_uri: str = "") -> bool:
-        if self.privacy_evidence:
-            return self._fallback(
-                camera_id, event_id, tag, fps, trigger_ts, done_cb, source_uri)
+        privacy_submitted = self._fallback(
+            camera_id, event_id, tag, fps, trigger_ts, done_cb, source_uri)
         route = self._routes.get(camera_id)
         if route is None or trigger_ts is None:
-            return self._fallback(
-                camera_id, event_id, tag, fps, trigger_ts, done_cb, source_uri)
+            self._done(done_cb, (
+                event_id, tag, "", "", 0.0, True,
+                _iso(trigger_ts - self.pre_s) if trigger_ts else "",
+                _iso(trigger_ts + self.post_s) if trigger_ts else "",
+                source_uri, "missing", "main_stream_unavailable", "", ""),
+                "raw")
+            return privacy_submitted
         try:
             self._queue.put_nowait((
                 camera_id, event_id, tag, fps, trigger_ts, done_cb, source_uri))
             return True
         except queue.Full:
-            return self._fallback(
-                camera_id, event_id, tag, fps, trigger_ts, done_cb, source_uri)
+            self._done(done_cb, (
+                event_id, tag, "", "", 0.0, True,
+                _iso(trigger_ts - self.pre_s), _iso(trigger_ts + self.post_s),
+                source_uri, "missing", "raw_queue_full", "", ""), "raw")
+            return privacy_submitted
 
     def _fallback(self, camera_id, event_id, tag, fps, trigger_ts,
                   done_cb, source_uri) -> bool:
@@ -366,13 +396,20 @@ class DualStreamClipRecorder:
         try:
             return self.fallback.submit(
                 camera_id, event_id, tag, fps, trigger_ts=trigger_ts,
-                done_cb=done_cb, source_uri=source_uri)
+                done_cb=done_cb, source_uri=source_uri, variant="privacy")
         except TypeError as exc:
-            if "source_uri" not in str(exc):
+            if "source_uri" not in str(exc) and "variant" not in str(exc):
                 raise
-            return self.fallback.submit(
-                camera_id, event_id, tag, fps, trigger_ts=trigger_ts,
-                done_cb=done_cb)
+            try:
+                return self.fallback.submit(
+                    camera_id, event_id, tag, fps, trigger_ts=trigger_ts,
+                    done_cb=done_cb, source_uri=source_uri)
+            except TypeError as nested:
+                if "source_uri" not in str(nested):
+                    raise
+                return self.fallback.submit(
+                    camera_id, event_id, tag, fps, trigger_ts=trigger_ts,
+                    done_cb=done_cb)
 
     def _run(self) -> None:
         while True:
@@ -385,19 +422,39 @@ class DualStreamClipRecorder:
                 time.sleep(min(wait_s + 0.5, self.post_s + 1.0))
             recorder, assembler, aligner = self._routes[camera_id]
             clock = aligner.snapshot() if aligner is not None else {}
-            result = assembler.assemble(event_id, trigger_ts, clock)
+            result = assembler.assemble(event_id, trigger_ts, clock, tag)
             if not result.get("ok"):
-                self._fallback(
-                    camera_id, event_id, tag, fps, trigger_ts, done_cb,
-                    source_uri)
+                self._done(done_cb, (
+                    event_id, tag, "", "", 0.0, True,
+                    _iso(trigger_ts - self.pre_s),
+                    _iso(trigger_ts + self.post_s),
+                    _public_uri(recorder.rtsp_uri), "missing",
+                    result.get("reason", "raw_unavailable"), "", ""), "raw")
                 continue
             path = result["path"]
             digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
             if done_cb is not None:
                 start, end = result["window"]
-                done_cb(
-                    event_id, tag, path, digest, round(end - start, 2), False,
-                    _iso(start), _iso(end), _public_uri(recorder.rtsp_uri))
+                actual_start, actual_end = result.get(
+                    "actual", (start, end))
+                self._done(done_cb, (
+                    event_id, tag, path, digest, round(
+                        actual_end - actual_start, 2),
+                    result.get("status") == "truncated",
+                    _iso(start), _iso(end), _public_uri(recorder.rtsp_uri),
+                    result.get("status", "ready"), "",
+                    _iso(actual_start), _iso(actual_end)), "raw")
+
+    @staticmethod
+    def _done(done_cb, args: tuple, variant: str) -> None:
+        if done_cb is None:
+            return
+        try:
+            done_cb(*args, variant=variant)
+        except TypeError as exc:
+            if "variant" not in str(exc):
+                raise
+            done_cb(*args)
 
     def close(self) -> None:
         try:

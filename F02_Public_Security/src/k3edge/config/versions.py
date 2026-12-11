@@ -8,6 +8,7 @@ import re
 import shutil
 import tempfile
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -30,6 +31,57 @@ _SIDECAR_SUFFIXES = (
 
 def version_dir(config_path: str) -> Path:
     return Path(config_path).with_suffix(".versions")
+
+
+@contextmanager
+def config_transaction():
+    """Serialize a filesystem mutation with its runtime reload."""
+    with _LOCK:
+        yield
+
+
+def snapshot_config_state(config_path: str) -> dict:
+    """Capture all publish/rollback managed files for transaction recovery."""
+    config = Path(config_path)
+    draft = config.with_suffix(".draft.yaml")
+    paths = [
+        config, config.with_suffix(".previous.yaml"), draft,
+        *(_sidecar_path(config, suffix) for suffix in _SIDECAR_SUFFIXES),
+        *(_sidecar_path(draft, suffix) for suffix in _SIDECAR_SUFFIXES),
+    ]
+    root = version_dir(config_path)
+    with _LOCK:
+        return {
+            "files": {
+                str(path): path.read_bytes() if path.is_file() else None
+                for path in paths
+            },
+            "version_root_exists": root.is_dir(),
+            "versions": {
+                str(path.relative_to(root)): path.read_bytes()
+                for path in root.rglob("*") if path.is_file()
+            } if root.is_dir() else {},
+        }
+
+
+def restore_config_state(config_path: str, snapshot: dict) -> None:
+    """Restore a snapshot, including drafts and version current markers."""
+    root = version_dir(config_path)
+    with _LOCK:
+        for name, payload in snapshot["files"].items():
+            path = Path(name)
+            if payload is None:
+                path.unlink(missing_ok=True)
+            else:
+                _atomic_write_bytes(path, payload)
+        if root.exists():
+            shutil.rmtree(root)
+        if snapshot["version_root_exists"]:
+            root.mkdir(parents=True, exist_ok=True)
+            for name, payload in snapshot["versions"].items():
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                _atomic_write_bytes(path, payload)
 
 
 def _atomic_write_text(path: Path, text: str) -> None:

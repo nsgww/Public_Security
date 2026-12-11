@@ -161,6 +161,69 @@ def _freeze_detector(site: SiteCfg, camera_id: str) -> FreezeDetector:
 
 
 class EdgeApp:
+    def _build_clip_pipeline(
+            self, site: SiteCfg,
+            stream_clocks: dict[str, StreamClockAligner]
+    ) -> tuple[ClipBuffer, DualStreamClipRecorder]:
+        """按一份完整配置构建隔离的证据管线；失败时不泄漏新资源。"""
+        clip_cfg = dict(getattr(site, "evidence", {}) or {})
+        clip_pre = float(clip_cfg.get("pre_s", 10.0))
+        clip_post = float(clip_cfg.get("post_s", 20.0))
+        clip_enabled = bool(clip_cfg.get("enabled", True))
+        max_fps = max((camera.fps for camera in site.cameras), default=10)
+        clips = ClipBuffer(
+            window_s=clip_pre + clip_post + 2.0,
+            max_frames=int((clip_pre + clip_post + 2.0) * max_fps) + 8)
+        fallback = ClipRecorder(
+            clips, os.path.join(self.data_dir, "evidence"),
+            pre_s=clip_pre, post_s=clip_post,
+            enabled=clip_enabled)
+        recorder = DualStreamClipRecorder(
+            os.path.join(self.data_dir, "evidence"),
+            fallback=fallback, pre_s=clip_pre, post_s=clip_post,
+            privacy_evidence=True)
+        recorder.enabled = clip_enabled
+        recorder.disabled_reason = (
+            "" if clip_enabled else "disabled_by_config")
+        try:
+            for camera in site.cameras:
+                if not clip_enabled:
+                    break
+                record = dict(camera.record_stream or {})
+                if camera.source != "rtsp" or not record.get("uri"):
+                    continue
+                record_uri = resolve_uri(
+                    str(record["uri"]),
+                    str(record.get("credential_ref")
+                        or camera.credential_ref),
+                    self.credentials)
+                inference = dict(camera.inference_stream or {})
+                inference_uri = resolve_uri(
+                    str(inference.get("uri") or camera.uri),
+                    str(inference.get("credential_ref")
+                        or camera.credential_ref),
+                    self.credentials)
+                if record_uri == inference_uri:
+                    self.audit.log(
+                        "video", "main_stream_recorder_skipped",
+                        camera=camera.camera_id,
+                        reason="same_as_inference")
+                    continue
+                status = recorder.add_camera(
+                    camera.camera_id, record_uri,
+                    os.path.join(self.data_dir, "recordings"),
+                    stream_clocks[camera.camera_id],
+                    segment_s=float(clip_cfg.get("segment_s", 2.0)))
+                self.audit.log(
+                    "video", "main_stream_recorder_start",
+                    camera=camera.camera_id, ok=bool(status.get("ok")),
+                    reason=status.get("reason", ""))
+            return clips, recorder
+        except Exception:
+            recorder.close()
+            clips.clear()
+            raise
+
     def __init__(self, site: SiteCfg, *, data_dir: str = "data",
                  config_path: str = "", loop: bool = False,
                  detector: Detector | None = None,
@@ -241,20 +304,6 @@ class EdgeApp:
                              timeout_s=float(site.notify.get("timeout_s", 2)),
                              audit=self.audit)
         clip_cfg = dict(getattr(site, "evidence", {}) or {})
-        clip_pre = float(clip_cfg.get("pre_s", 10.0))
-        clip_post = float(clip_cfg.get("post_s", 20.0))
-        max_fps = max((c.fps for c in site.cameras), default=10)
-        self.clips = ClipBuffer(
-            window_s=clip_pre + clip_post + 2.0,
-            max_frames=int((clip_pre + clip_post + 2.0) * max_fps) + 8)
-        fallback_clip_recorder = ClipRecorder(
-            self.clips, os.path.join(data_dir, "evidence"),
-            pre_s=clip_pre, post_s=clip_post,
-            enabled=bool(clip_cfg.get("enabled", True)))
-        self.clip_recorder = DualStreamClipRecorder(
-            os.path.join(data_dir, "evidence"),
-            fallback=fallback_clip_recorder,
-            pre_s=clip_pre, post_s=clip_post, privacy_evidence=True)
         self.stream_clocks: dict[str, StreamClockAligner] = {}
         self.quality_monitors: dict[str, VideoQualityMonitor] = {}
         for camera in site.cameras:
@@ -263,30 +312,8 @@ class EdgeApp:
             self.quality_monitors[camera.camera_id] = VideoQualityMonitor(
                 enter_frames=int(clip_cfg.get("quality_enter_frames", 3)),
                 exit_frames=int(clip_cfg.get("quality_exit_frames", 3)))
-            record = dict(camera.record_stream or {})
-            if camera.source != "rtsp" or not record.get("uri"):
-                continue
-            ref = str(record.get("credential_ref") or camera.credential_ref)
-            record_uri = resolve_uri(
-                str(record["uri"]), ref, self.credentials)
-            inference = dict(camera.inference_stream or {})
-            inference_uri = resolve_uri(
-                str(inference.get("uri") or camera.uri),
-                ref, self.credentials)
-            if record_uri == inference_uri:
-                self.audit.log(
-                    "video", "main_stream_recorder_skipped",
-                    camera=camera.camera_id, reason="same_as_inference")
-                continue
-            status = self.clip_recorder.add_camera(
-                camera.camera_id, record_uri,
-                os.path.join(data_dir, "recordings"),
-                self.stream_clocks[camera.camera_id],
-                segment_s=float(clip_cfg.get("segment_s", 2.0)))
-            self.audit.log(
-                "video", "main_stream_recorder_start",
-                camera=camera.camera_id, ok=bool(status.get("ok")),
-                reason=status.get("reason", ""))
+        self.clips, self.clip_recorder = self._build_clip_pipeline(
+            site, self.stream_clocks)
         vlm_cfg = dict(getattr(site, "models", {}).get("vlm", {}) or {})
         self.vlm = VlmReviewer(
             self.store, os.path.join(data_dir, "evidence"),
@@ -923,12 +950,17 @@ class EdgeApp:
     def f03_status(self, camera_id: str = "") -> dict:
         camera, scenario, rule = self._f03_rule(camera_id)
         status = rule.snapshot(time.time())
+        signal = self.gate.readback(
+            str(scenario.params.get("junction_id", "")) or None)
         status.update({
             "scenario": "F03",
             "rule_version": scenario.rule_version,
             "thresholds": self._effective_f03_thresholds(scenario.params),
-            "signal": self.gate.readback(
-                str(scenario.params.get("junction_id", "")) or None),
+            # warning_active 保持兼容，表示规则期望；以下字段表示实际回读。
+            "warning_requested": bool(status.get("warning_active")),
+            "warning_output_active": signal.get("warning_mode") == "active",
+            "warning_output_state": signal.get("warning_mode", "off"),
+            "signal": signal,
         })
         return status
 
@@ -1602,18 +1634,57 @@ class EdgeApp:
         old_pipes = list(self._pipes)
         old_detector = self.detector
         old_gate = self.gate
+        old_clips = self.clips
+        old_clip_recorder = self.clip_recorder
         candidate = load_for_hot_reload(Path(self.config_path))
-        self._stop_all_continuous_previews()
         if candidate.site_id != old_site.site_id:
             raise ValueError("site_id 不能修改")
 
         created = []
+        new_clips = None
+        new_clip_recorder = None
         try:
             for camera in candidate.cameras:
                 source = self._source_factory(camera)
                 source.open()
                 created.append((camera, source))
+            new_detector = build_detector(candidate)
+            clip_cfg = dict(getattr(candidate, "evidence", {}) or {})
+            new_stream_clocks = {
+                camera.camera_id: StreamClockAligner(
+                    limit_ms=float(
+                        clip_cfg.get("stream_offset_limit_ms", 500.0)))
+                for camera in candidate.cameras
+            }
+            new_quality_monitors = {
+                camera.camera_id: VideoQualityMonitor(
+                    enter_frames=int(
+                        clip_cfg.get("quality_enter_frames", 3)),
+                    exit_frames=int(
+                        clip_cfg.get("quality_exit_frames", 3)))
+                for camera in candidate.cameras
+            }
+            new_clips, new_clip_recorder = self._build_clip_pipeline(
+                candidate, new_stream_clocks)
+            new_pipes = []
+            for camera, source in created:
+                rules = [(sc, build_rule(sc)) for sc in candidate.scenarios
+                         if sc.camera_id == camera.camera_id]
+                new_pipes.append({
+                    "camera": camera,
+                    "source": source,
+                    "tracker": CentroidTracker(),
+                    "rules": rules,
+                    "freeze_detector": _freeze_detector(
+                        candidate, camera.camera_id),
+                    "quality_monitor": new_quality_monitors[camera.camera_id],
+                    "stream_clock": new_stream_clocks[camera.camera_id],
+                })
         except Exception:
+            if new_clip_recorder is not None:
+                new_clip_recorder.close()
+            if new_clips is not None:
+                new_clips.clear()
             for _, source in created:
                 try:
                     source.close()
@@ -1621,48 +1692,38 @@ class EdgeApp:
                     pass
             raise
 
-        with self._source_lock:
-            self.site = candidate
-            self.gate.close()
-            self.gate = SignalGate(
-                candidate.signal, audit=self.audit,
-                time_guard=self.time_authority.control_allowed)
-            self.gate.start()
-            self.auth = Auth(candidate.tokens)
-            self.detector = build_detector(candidate)
-            self.manager.site_id = candidate.site_id
-            self._pipes = []
-            for camera, source in created:
-                rules = [(sc, build_rule(sc)) for sc in candidate.scenarios
-                         if sc.camera_id == camera.camera_id]
-                pipe = {
-                    "camera": camera,
-                    "source": source,
-                    "tracker": CentroidTracker(),
-                    "rules": rules,
-                    "freeze_detector": _freeze_detector(
-                        candidate, camera.camera_id),
-                    "quality_monitor": self.quality_monitors.setdefault(
-                        camera.camera_id, VideoQualityMonitor()),
-                    "stream_clock": self.stream_clocks.setdefault(
-                        camera.camera_id, StreamClockAligner()),
-                }
-                self._pipes.append(pipe)
-                self._restart_continuous_preview(camera)
-                self.health.update_source(source.status())
-                record = dict(camera.record_stream or {})
-                if camera.source == "rtsp" and record.get("uri"):
-                    record_uri = resolve_uri(
-                        str(record["uri"]),
-                        str(record.get("credential_ref")
-                            or camera.credential_ref),
-                        self.credentials)
-                    self.clip_recorder.add_camera(
-                        camera.camera_id, record_uri,
-                        os.path.join(self.data_dir, "recordings"),
-                        self.stream_clocks[camera.camera_id],
-                        segment_s=float(
-                            candidate.evidence.get("segment_s", 2.0)))
+        try:
+            self._stop_all_continuous_previews()
+            with self._source_lock:
+                self.site = candidate
+                self.gate.close()
+                self.gate = SignalGate(
+                    candidate.signal, audit=self.audit,
+                    time_guard=self.time_authority.control_allowed)
+                self.gate.start()
+                self.auth = Auth(candidate.tokens)
+                self.detector = new_detector
+                self.manager.site_id = candidate.site_id
+                self.stream_clocks = new_stream_clocks
+                self.quality_monitors = new_quality_monitors
+                self._pipes = new_pipes
+                self.clips = new_clips
+                self.clip_recorder = new_clip_recorder
+                self.manager._clip_recorder = new_clip_recorder
+        except Exception:
+            new_clip_recorder.close()
+            new_clips.clear()
+            for _, source in created:
+                try:
+                    source.close()
+                except Exception:
+                    pass
+            raise
+        old_clip_recorder.close()
+        old_clips.clear()
+        for camera, source in created:
+            self._restart_continuous_preview(camera)
+            self.health.update_source(source.status())
         for old_pipe in old_pipes:
             try:
                 old_pipe["source"].close()

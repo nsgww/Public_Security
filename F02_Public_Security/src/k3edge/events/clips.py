@@ -149,7 +149,7 @@ class ClipRecorder:
 
     def submit(self, camera_id: str, event_id: str, tag: str, fps: float,
                trigger_ts: float | None = None, done_cb=None,
-               source_uri: str = "") -> bool:
+               source_uri: str = "", variant: str = "privacy") -> bool:
         """入队一次截段；队列满时丢弃（快照证据不受影响）。
 
         done_cb(event_id, tag, path, digest, duration_s, truncated, start_iso,
@@ -162,22 +162,22 @@ class ClipRecorder:
             _iso(trigger_ts + self.post_s) if trigger_ts is not None else "")
         if not self.enabled:
             if done_cb is not None:
-                done_cb(
+                self._done(done_cb, (
                     event_id, tag, "", "", 0.0, True,
                     start_iso, end_iso, source_uri,
-                    "disabled", self.disabled_reason, "", "")
+                    "missing", self.disabled_reason, "", ""), variant)
             return False
         job = (camera_id, event_id, tag, float(fps), trigger_ts, done_cb,
-               source_uri)
+               source_uri, variant)
         try:
             self._queue.put_nowait(job)
             return True
         except queue.Full:
             if done_cb is not None:
-                done_cb(
+                self._done(done_cb, (
                     event_id, tag, "", "", 0.0, True,
                     start_iso, end_iso, source_uri,
-                    "failed", "queue_full", "", "")
+                    "missing", "queue_full", "", ""), variant)
             return False
 
     def _run(self) -> None:
@@ -185,11 +185,12 @@ class ClipRecorder:
             job = self._queue.get()
             if job is None:
                 return
-            camera_id, event_id, tag, fps, trigger_ts, done_cb, source_uri = job
+            (camera_id, event_id, tag, fps, trigger_ts, done_cb, source_uri,
+             variant) = job
             try:
                 self._record_clip(
                     camera_id, event_id, tag, fps, trigger_ts, done_cb,
-                    source_uri)
+                    source_uri, variant)
             except Exception as exc:
                 start_iso = (
                     _iso(trigger_ts - self.pre_s)
@@ -199,16 +200,17 @@ class ClipRecorder:
                     if trigger_ts is not None else "")
                 if done_cb is not None:
                     try:
-                        done_cb(
+                        self._done(done_cb, (
                             event_id, tag, "", "", 0.0, True, start_iso,
-                            end_iso, source_uri, "failed",
-                            f"worker_error:{type(exc).__name__}", "", "")
+                            end_iso, source_uri, "missing",
+                            f"worker_error:{type(exc).__name__}", "", ""),
+                                   variant)
                     except Exception:
                         pass
 
     def _record_clip(self, camera_id: str, event_id: str, tag: str,
                      fps: float, trigger_ts: float | None, done_cb,
-                     source_uri: str) -> None:
+                     source_uri: str, variant: str = "privacy") -> None:
         start_iso = end_iso = ""
         if trigger_ts is None:
             frames = self.buffer.snapshot(camera_id)
@@ -233,23 +235,38 @@ class ClipRecorder:
         actual_end_iso = _iso(frames[-1][0]) if frames else ""
         if len(frames) < 2:
             if done_cb is not None:
-                done_cb(event_id, tag, "", "", 0.0, True, start_iso,
-                        end_iso, source_uri, "missing", "insufficient_frames",
-                        actual_start_iso, actual_end_iso)
+                self._done(done_cb, (
+                    event_id, tag, "", "", 0.0, True, start_iso,
+                    end_iso, source_uri, "missing", "insufficient_frames",
+                    actual_start_iso, actual_end_iso), variant)
             return
-        out_path = os.path.join(self.evidence_dir, f"{event_id}.{tag}.mp4")
+        out_path = os.path.join(
+            self.evidence_dir, f"{event_id}.{tag}.{variant}.mp4")
         ok, digest = _encode_ppm_clip(frames, fps, out_path)
         if not ok:
             if done_cb is not None:
-                done_cb(event_id, tag, "", "", 0.0, True, start_iso,
-                        end_iso, source_uri, "failed", "encode_failed",
-                        actual_start_iso, actual_end_iso)
+                self._done(done_cb, (
+                    event_id, tag, "", "", 0.0, True, start_iso,
+                    end_iso, source_uri, "missing", "encode_failed",
+                    actual_start_iso, actual_end_iso), variant)
             return
         if done_cb is not None:
             duration = max(0.0, frames[-1][0] - frames[0][0])
-            done_cb(event_id, tag, out_path, digest, round(duration, 2),
-                    truncated, start_iso, end_iso, source_uri,
-                    "ready", "", actual_start_iso, actual_end_iso)
+            self._done(done_cb, (
+                event_id, tag, out_path, digest, round(duration, 2),
+                truncated, start_iso, end_iso, source_uri,
+                "truncated" if truncated else "ready", "",
+                actual_start_iso, actual_end_iso), variant)
+
+    @staticmethod
+    def _done(done_cb, args: tuple, variant: str) -> None:
+        """扩展 variant，同时兼容旧 callback 签名。"""
+        try:
+            done_cb(*args, variant=variant)
+        except TypeError as exc:
+            if "variant" not in str(exc):
+                raise
+            done_cb(*args)
 
     def close(self) -> None:
         if not self.enabled:

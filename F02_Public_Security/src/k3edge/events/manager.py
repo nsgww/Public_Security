@@ -29,6 +29,22 @@ _STAGE_BY_KIND = {
     "event_close": EventStage.CLOSED,
 }
 
+_PUBLIC_EVIDENCE_STATUSES = {"pending", "ready", "truncated", "missing"}
+
+
+def _evidence_id(event_id: str, stage: str, variant: str, kind: str) -> str:
+    seed = f"{event_id}\0{stage}\0{variant}\0{kind}".encode("utf-8")
+    return "evd_" + hashlib.sha256(seed).hexdigest()[:24]
+
+
+def _public_status(value: str | None) -> str:
+    value = str(value or "pending").lower()
+    if value in _PUBLIC_EVIDENCE_STATUSES:
+        return value
+    if value in ("failed", "disabled", "corrupt", "unverified", "error"):
+        return "missing"
+    return "pending"
+
 
 def _safe_source_uri(value: str | None) -> str:
     """Keep useful source identity without persisting URL credentials/tokens."""
@@ -69,6 +85,8 @@ class EventManager:
         self._by_key: dict[str, str] = {}   # 关联键 -> event_id
         self._subs: list[queue.Queue] = []
         self._lock = threading.Lock()
+        # clip worker 可并发回写同一事件的 raw/privacy variant。
+        self._evidence_lock = threading.RLock()
         self._restore_open_keys()
         self._validate_evidence_index()
 
@@ -109,6 +127,11 @@ class EventManager:
         }
 
     def _validate_evidence_index(self) -> None:
+        """启动校验与 worker 证据回写使用同一专用锁。"""
+        with self._evidence_lock:
+            self._validate_evidence_index_unlocked()
+
+    def _validate_evidence_index_unlocked(self) -> None:
         """Check indexed evidence files and digests once during startup."""
         root = os.path.realpath(self.evidence_dir)
         os.makedirs(root, exist_ok=True)
@@ -136,8 +159,13 @@ class EventManager:
             for item in evidence:
                 if not isinstance(item, dict):
                     continue
-                if item.get("status") == "disabled":
-                    continue
+                item.setdefault("variant", "privacy")
+                item.setdefault("kind", "snapshot")
+                item.setdefault("stage", "primary")
+                item.setdefault("evidence_id", _evidence_id(
+                    ev.event_id, str(item["stage"]), str(item["variant"]),
+                    str(item["kind"])))
+                item["status"] = _public_status(item.get("status"))
                 path = str(item.get("path") or "")
                 expected = str(item.get("sha256") or "").lower()
                 if not path:
@@ -153,7 +181,7 @@ class EventManager:
                 except ValueError:
                     inside_root = False
                 if not inside_root:
-                    item["status"] = "corrupt"
+                    item["status"] = "missing"
                     item["integrity_error"] = "path_outside_evidence_dir"
                     corrupt += 1
                     continue
@@ -163,7 +191,7 @@ class EventManager:
                     missing += 1
                     continue
                 if not expected:
-                    item["status"] = "unverified"
+                    item["status"] = "missing"
                     item["integrity_error"] = "sha256_missing"
                     unverified += 1
                     continue
@@ -178,7 +206,7 @@ class EventManager:
                     missing += 1
                     continue
                 if digest.hexdigest() != expected:
-                    item["status"] = "corrupt"
+                    item["status"] = "missing"
                     item["integrity_error"] = "sha256_mismatch"
                     corrupt += 1
                 else:
@@ -392,10 +420,22 @@ class EventManager:
         }
         path, digest = save_snapshot(image, self.evidence_dir, ev.event_id, tag)
         if path:
+            captured_iso = iso_from_ts(frame.ts) if frame is not None else ""
             ev.evidence_ref = path
             ev.detail.setdefault("evidence", []).append(
-                {"stage": tag, "kind": "snapshot", "path": path,
+                {"evidence_id": _evidence_id(
+                     ev.event_id, tag, "privacy", "snapshot"),
+                 "stage": tag, "kind": "snapshot", "variant": "privacy",
+                 "status": "ready", "path": path,
                  "sha256": digest,
+                 "start_offset_s": 0.0, "end_offset_s": 0.0,
+                 "start": captured_iso, "end": captured_iso,
+                 "start_iso": captured_iso, "end_iso": captured_iso,
+                 "actual_start": captured_iso, "actual_end": captured_iso,
+                 "actual_start_iso": captured_iso,
+                 "actual_end_iso": captured_iso,
+                 "source_uri": str(ev.detail.get(
+                     "source_uri", self._source_uri)),
                  "privacy_processed": privacy_processed,
                  "privacy_applied": privacy_applied})
         clip_job = None
@@ -407,38 +447,49 @@ class EventManager:
             end_iso = (
                 iso_from_ts(trigger_ts + self._clip_recorder.post_s)
                 if trigger_ts is not None and self._clip_recorder else "")
-            clip_item = {
-                "stage": f"{tag}_clip",
-                "kind": "clip",
-                "status": "pending",
-                "path": "",
-                "sha256": "",
-                "duration_s": 0.0,
-                "truncated": False,
-                "start_iso": start_iso,
-                "end_iso": end_iso,
-                "actual_start_iso": "",
-                "actual_end_iso": "",
-                "source_uri": str(ev.detail.get(
-                    "source_uri", self._source_uri)),
-                "privacy_processed": bool(getattr(
-                    self._clip_recorder, "privacy_evidence", False)),
-                "privacy_applied": bool(getattr(
-                    self._clip_recorder, "privacy_evidence", False)),
-            }
-            if frame is None:
-                clip_item.update({
-                    "status": "missing",
-                    "error": "trigger_frame_missing",
-                    "truncated": True,
-                })
-            elif self._clip_recorder is None:
-                clip_item.update({
-                    "status": "disabled",
-                    "error": "recorder_unavailable",
-                    "truncated": True,
-                })
-            ev.detail.setdefault("evidence", []).append(clip_item)
+            stage_name = f"{tag}_clip"
+            for variant in ("privacy", "raw"):
+                clip_item = {
+                    "evidence_id": _evidence_id(
+                        ev.event_id, stage_name, variant, "clip"),
+                    "stage": stage_name,
+                    "variant": variant,
+                    "kind": "clip",
+                    "status": "pending",
+                    "path": "",
+                    "sha256": "",
+                    "duration_s": 0.0,
+                    "truncated": False,
+                    "start_offset_s": -float(
+                        getattr(self._clip_recorder, "pre_s", 0.0)),
+                    "end_offset_s": float(
+                        getattr(self._clip_recorder, "post_s", 0.0)),
+                    "start_iso": start_iso,
+                    "end_iso": end_iso,
+                    "start": start_iso,
+                    "end": end_iso,
+                    "actual_start_iso": "",
+                    "actual_end_iso": "",
+                    "actual_start": "",
+                    "actual_end": "",
+                    "source_uri": str(ev.detail.get(
+                        "source_uri", self._source_uri)),
+                    "privacy_processed": variant == "privacy",
+                    "privacy_applied": variant == "privacy",
+                }
+                if frame is None:
+                    clip_item.update({
+                        "status": "missing",
+                        "error": "trigger_frame_missing",
+                        "truncated": True,
+                    })
+                elif self._clip_recorder is None:
+                    clip_item.update({
+                        "status": "missing",
+                        "error": "recorder_unavailable",
+                        "truncated": True,
+                    })
+                ev.detail.setdefault("evidence", []).append(clip_item)
             if frame is not None and self._clip_recorder is not None:
                 clip_job = {
                     "camera_id": ev.camera_id,
@@ -467,7 +518,22 @@ class EventManager:
                       end_iso: str = "", source_uri: str = "",
                       status: str = "ready", error: str = "",
                       actual_start_iso: str = "",
-                      actual_end_iso: str = "") -> None:
+                      actual_end_iso: str = "",
+                      variant: str = "privacy") -> None:
+        with self._evidence_lock:
+            self._update_clip_evidence(
+                event_id, tag, path, digest, duration_s, truncated,
+                start_iso, end_iso, source_uri, status, error,
+                actual_start_iso, actual_end_iso, variant)
+
+    def _update_clip_evidence(
+            self, event_id: str, tag: str, path: str,
+            digest: str, duration_s: float,
+            truncated: bool = False, start_iso: str = "",
+            end_iso: str = "", source_uri: str = "",
+            status: str = "ready", error: str = "",
+            actual_start_iso: str = "", actual_end_iso: str = "",
+            variant: str = "privacy") -> None:
         ev = self.store.get(event_id)
         if ev is None:
             return
@@ -476,12 +542,17 @@ class EventManager:
             entry for entry in ev.detail.get("evidence", [])
             if entry.get("kind") == "clip"
             and entry.get("stage") == stage_name
+            and entry.get("variant", "privacy") == variant
         ), None)
         if item is None:
-            item = {"stage": stage_name, "kind": "clip"}
+            item = {
+                "evidence_id": _evidence_id(
+                    event_id, stage_name, variant, "clip"),
+                "stage": stage_name, "kind": "clip", "variant": variant,
+            }
             ev.detail.setdefault("evidence", []).append(item)
         item.update({
-            "status": status,
+            "status": _public_status(status),
             "error": error,
             "path": path,
             "sha256": digest,
@@ -489,19 +560,22 @@ class EventManager:
             "truncated": bool(truncated),
             "start_iso": start_iso,
             "end_iso": end_iso,
+            "start": start_iso,
+            "end": end_iso,
             "actual_start_iso": actual_start_iso,
             "actual_end_iso": actual_end_iso,
+            "actual_start": actual_start_iso,
+            "actual_end": actual_end_iso,
             "source_uri": source_uri,
-            "privacy_processed": bool(getattr(
-                self._clip_recorder, "privacy_evidence", False)),
-            "privacy_applied": bool(getattr(
-                self._clip_recorder, "privacy_evidence", False)),
+            "privacy_processed": variant == "privacy",
+            "privacy_applied": variant == "privacy",
         })
         self.store.upsert(ev)
         if self._audit is not None:
             self._audit.log("evidence", "clip_saved", event_id=event_id,
                             tag=tag, status=status, error=error,
-                            path=path, sha256=digest, truncated=truncated)
+                            path=path, sha256=digest, truncated=truncated,
+                            variant=variant)
 
     # ---------------- 人工处置 ----------------
 

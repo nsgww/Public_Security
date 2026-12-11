@@ -147,8 +147,7 @@ def list_approvals(config_path: str, status: str | None = None) -> dict:
     return {"items": records}
 
 
-def consume(config_path: str, approval_id: str,
-            actor: str = "") -> dict:
+def validate(config_path: str, approval_id: str) -> dict:
     path, digest = _path(config_path), _draft_hash(config_path)
     with _LOCK:
         store = _read(path)
@@ -157,10 +156,46 @@ def consume(config_path: str, approval_id: str,
             raise ValueError("approval_not_approved")
         if record.get("draft_sha256") != digest:
             raise ValueError("draft_changed_since_approval")
-        record.update({"status": "consumed", "consumed_by": str(actor),
-                       "consumed_at": _now()})
+        return copy.deepcopy(record)
+
+
+def idempotent_result(config_path: str, approval_id: str) -> dict | None:
+    with _LOCK:
+        record = _record(_read(_path(config_path)), approval_id)
+        result = record.get("publish_result")
+        if record.get("status") != "consumed" or not isinstance(result, dict):
+            return None
+        data = copy.deepcopy(result)
+        data.update({"approval_id": str(approval_id), "idempotent": True})
+        return data
+
+
+def consume_success(config_path: str, approval_id: str, actor: str,
+                    draft_sha256: str, result: dict) -> dict:
+    if not isinstance(result, dict):
+        raise TypeError("publish_result_invalid")
+    path = _path(config_path)
+    with _LOCK:
+        store = _read(path)
+        record = _record(store, approval_id)
+        if record.get("status") != "approved":
+            raise ValueError("approval_not_approved")
+        if record.get("draft_sha256") != str(draft_sha256):
+            raise ValueError("draft_changed_since_approval")
+        record.update({
+            "status": "consumed", "consumed_by": str(actor),
+            "consumed_at": _now(), "publish_result": copy.deepcopy(result),
+        })
         _write(path, store)
         return copy.deepcopy(record)
+
+
+def consume(config_path: str, approval_id: str,
+            actor: str = "") -> dict:
+    """Backward-compatible immediate consume; new publish flow uses success."""
+    record = validate(config_path, approval_id)
+    return consume_success(
+        config_path, approval_id, actor, record["draft_sha256"], {})
 
 
 def list(config_path: str, status: str | None = None) -> dict:
