@@ -302,6 +302,38 @@ class F03SchoolRule:
             "request_id": request_id,
         })
 
+    def reset(self, ts: float, reason: str = "source_reset") -> list[RuleHit]:
+        """Clear transient tracks and cancel active signal demands."""
+        hits = []
+        if self._demand_active:
+            hits.append(RuleHit("demand_off", ts, Severity.INFO, {
+                "junction_id": self.junction_id,
+                "approach_id": self.approach_id,
+                "reason": reason,
+            }))
+        if self._warning_active:
+            hits.append(RuleHit("warning_off", ts, Severity.INFO, {
+                "junction_id": self.junction_id,
+                "approach_id": self.warning_approach_id,
+                "reason": reason,
+            }))
+        self._wait_since = None
+        self._escalate_since = None
+        self._demand_active = False
+        self._demand_level = ""
+        self._warning_active = False
+        self._occupancy_count = 0
+        self._waiting_tracks.clear()
+        self._crossing_tracks.clear()
+        self._yield_reported.clear()
+        self._yield_reported_group = self._occupancy_group
+        self._timeline.append({
+            "ts": iso_from_ts(datetime.now().timestamp()),
+            "kind": "rule_reset",
+            "reason": reason,
+        })
+        return hits
+
     def snapshot(self, ts: float) -> dict:
         calendar = self._calendar_state(ts)
         return {

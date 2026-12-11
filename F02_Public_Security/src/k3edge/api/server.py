@@ -29,6 +29,7 @@ from ..config.templates import (
 from ..config.versions import (
     config_transaction, get_current_payload, get_draft, list_versions, publish,
     restore_config_state, rollback, save_draft, snapshot_config_state)
+from ..ingestion.file_proxy import prepare_playback_video
 from ..platform.auth import AuthError
 from .runtime_guard import (
     BoundedThreadingHTTPServer, configured_guards, with_runtime_metrics)
@@ -1282,10 +1283,17 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
             self._err("E_UPLOAD_FAILED", str(exc), 500)
             return
+        playback_path, playback = prepare_playback_video(
+            str(target), fps=10.0)
         self._send_json({
             "ok": True,
-            "data": {"path": str(target),
-                     "bytes": written, "filename": target.name},
+            "data": {
+                "path": playback_path,
+                "original_path": str(target),
+                "bytes": written,
+                "filename": Path(playback_path).name,
+                "playback_proxy": playback,
+            },
         })
 
     def _config_write_guard(self) -> str | None:

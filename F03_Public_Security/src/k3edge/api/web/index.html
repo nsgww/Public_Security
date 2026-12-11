@@ -908,10 +908,10 @@
     <button id="source-upload-test" class="h2-btn" type="button">上传并测试</button>
     <label>子流宽<input id="source-width" type="number" min="1" max="4096" value="704"></label>
     <label>子流高<input id="source-height" type="number" min="1" max="4096" value="576"></label>
-    <label>子流 FPS<input id="source-fps" type="number" min="1" max="120" value="10"></label>
+    <label>子流 FPS<input id="source-fps" type="number" min="1" max="30" value="10"></label>
     <label>主流宽<input id="source-record-width" type="number" min="1" max="8192" value="1920"></label>
     <label>主流高<input id="source-record-height" type="number" min="1" max="8192" value="1080"></label>
-    <label>主流 FPS<input id="source-record-fps" type="number" min="1" max="120" value="25"></label>
+    <label>主流 FPS<input id="source-record-fps" type="number" min="1" max="30" value="25"></label>
     <label>安装高度（米）<input id="asset-installation-height" type="number" min="0" max="1000" step="0.1"></label>
     <label>朝向<input id="asset-orientation" autocomplete="off"></label>
     <label>视角<input id="asset-field-of-view" autocomplete="off"></label>
@@ -2507,6 +2507,8 @@
         var body = JSON.parse(request.responseText);
         if (!body.ok) throw new Error((body.error && body.error.msg) || "上传失败");
         sourcePath.value = body.data.path;
+        sourceWidth.value = "";
+        sourceHeight.value = "";
         setSourceStatus("切换离线视频");
         sourceSave.click();
       } catch (error) {

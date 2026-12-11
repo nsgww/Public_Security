@@ -321,7 +321,7 @@ class EdgeApp:
             mmproj=str(vlm_cfg.get("mmproj", "")),
             timeout_s=float(vlm_cfg.get("timeout_s", 120.0)),
             max_tokens=int(vlm_cfg.get("max_tokens", 64)),
-            enabled=bool(vlm_cfg.get("enabled", True)))
+            enabled=bool(vlm_cfg.get("enabled", False)))
         self.manager = EventManager(self.store,
                                     os.path.join(data_dir, "evidence"),
                                     site.site_id, notify_cb=self._notify,
@@ -362,6 +362,7 @@ class EdgeApp:
                 "quality_monitor": self.quality_monitors[cam.camera_id],
                 "stream_clock": self.stream_clocks[cam.camera_id],
             }
+            self._bind_source_preview(pipe)
             self._pipes.append(pipe)
             self._restart_continuous_preview(cam)
 
@@ -497,6 +498,10 @@ class EdgeApp:
                 }
             age_ms = round(
                 max(0.0, (time.monotonic() - item["_monotonic"]) * 1000.0), 1)
+            stale = age_ms > 2500.0
+            detections = (
+                [] if stale else
+                [dict(det) for det in item["detections"]])
             return {
                 "camera_id": item["camera_id"],
                 "width": item["width"],
@@ -504,10 +509,10 @@ class EdgeApp:
                 "source_ts": item["source_ts"],
                 "inference_ms": item["inference_ms"],
                 "model_version": item["model_version"],
-                "detections": [dict(det) for det in item["detections"]],
+                "detections": detections,
                 "excluded_count": item.get("excluded_count", 0),
                 "age_ms": age_ms,
-                "stale": age_ms > 2500.0,
+                "stale": stale,
             }
 
     def _reset_camera_runtime(self, camera_id: str) -> None:
@@ -531,12 +536,7 @@ class EdgeApp:
         if not self._continuous_enabled or camera.source == "none":
             return None
         if camera.source == "file":
-            return {
-                "uri": camera.uri,
-                "width": camera.width,
-                "height": camera.height,
-                "loop": True,
-            }
+            return None
         if camera.source != "rtsp":
             return None
         stream = dict(camera.record_stream or {})
@@ -620,6 +620,38 @@ class EdgeApp:
             float(status.get("fps") or 0.0) >= 1.0
         )
 
+    def _bind_source_preview(self, pipe: dict) -> None:
+        source = pipe["source"]
+        if not hasattr(source, "set_frame_sink"):
+            pipe.pop("live_preview", None)
+            return
+        camera_id = pipe["camera"].camera_id
+        source.set_frame_sink(
+            lambda data, width, height, cid=camera_id:
+            self._submit_source_preview(cid, data, width, height))
+        pipe["live_preview"] = True
+
+    def _submit_source_preview(
+            self, camera_id: str, data: bytes, width: int, height: int) -> None:
+        now = time.monotonic()
+        with self._detection_lock:
+            state = self._overlay_state.get(camera_id)
+            if state is None:
+                return
+            sampled_at, label_items, privacy_items, inference_ms = state
+            age_s = max(0.0, now - sampled_at)
+            if age_s > 5.0:
+                return
+            labels = list(label_items) if age_s <= 2.5 else []
+            privacy = list(label_items) + list(privacy_items)
+        image = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
+        clean, _ = protect_privacy(image, privacy, policy="balanced")
+        self.preview.submit_raw(camera_id, clean.tobytes(), width, height)
+        if (self.preview_overlay_active(camera_id)
+                and not self._continuous_preview_ready(camera_id)):
+            annotated = annotate_detections(clean, labels, inference_ms)
+            self.overlay_preview.submit_image(camera_id, annotated)
+
     def _submit_continuous_overlay(self, camera_id: str, image) -> None:
         if not self.preview_overlay_active(camera_id):
             return
@@ -627,21 +659,17 @@ class EdgeApp:
         with self._detection_lock:
             state = self._overlay_state.get(camera_id)
             if state is None:
-                labels = []
-                privacy = []
-                inference_ms = 0.0
-            else:
-                sampled_at, label_items, privacy_items, inference_ms = state
-                age_s = max(0.0, now - sampled_at)
-                labels = list(label_items) if age_s <= 2.5 else []
-                privacy = (
-                    list(label_items) + list(privacy_items)
-                    if age_s <= 5.0 else [])
+                return
+            sampled_at, label_items, privacy_items, inference_ms = state
+            age_s = max(0.0, now - sampled_at)
+            if age_s > 5.0:
+                return
+            labels = list(label_items) if age_s <= 2.5 else []
+            privacy = list(label_items) + list(privacy_items)
         try:
             clear_frame = np.asarray(image)
-            if privacy:
-                clear_frame, _ = protect_privacy(
-                    clear_frame, privacy, policy="balanced")
+            clear_frame, _ = protect_privacy(
+                clear_frame, privacy, policy="balanced")
             annotated = annotate_detections(
                 clear_frame, labels, inference_ms)
             self.overlay_preview.submit_image(camera_id, annotated)
@@ -1089,6 +1117,11 @@ class EdgeApp:
         if action == "cancel":
             cancelled = self.gate.cancel_by_approach(
                 junction_id, approach_id)
+            with self._rules_lock:
+                rule._demand_active = False
+                rule._demand_level = ""
+                rule._wait_since = None
+                rule._escalate_since = None
             rule.record_manual_request(operator, "cancel")
             self.audit.log(
                 "api", "f03_manual_crossing_cancel",
@@ -1551,11 +1584,16 @@ class EdgeApp:
                 pipe["source"] = new_source
                 pipe["tracker"] = CentroidTracker()
                 pipe.pop("_last_state", None)
+                self._bind_source_preview(pipe)
             try:
                 old_source.close()
             except Exception:
                 pass
             self._reset_camera_runtime(camera_id)
+            self._reset_f03_rules(
+                camera_id, time.time(),
+                "source_disconnected" if clean["source"] == "none"
+                else "source_switched")
             self._restart_continuous_preview(camera)
             self.health.update_source(new_source.status())
         record = dict(camera.record_stream or {})
@@ -1858,6 +1896,9 @@ class EdgeApp:
         if not active and not is_open:
             alerts[anomaly] = False
             return
+        if anomaly == "source_unavailable" and active:
+            self._reset_f03_rules(
+                camera_id, ts, "source_unavailable")
         message = {
             "source_unavailable": "视频源不可用", "frozen": "画面冻结",
             "overexposed": "画面过曝", "underexposed": "画面欠曝",
@@ -1878,6 +1919,19 @@ class EdgeApp:
             model_version=self.detector.model_version)
         if event is not None:
             alerts[anomaly] = active
+
+    def _reset_f03_rules(self, camera_id: str, ts: float,
+                         reason: str) -> None:
+        with self._rules_lock:
+            for pipe in self._pipes:
+                if pipe["camera"].camera_id != camera_id:
+                    continue
+                for scenario, rule in pipe["rules"]:
+                    if (scenario.scenario != "F03"
+                            or not hasattr(rule, "reset")):
+                        continue
+                    for hit in rule.reset(ts, reason):
+                        self._handle_hit(pipe, scenario, rule, hit, None)
 
     def _update_source_anomaly(self, pipe: dict, status: dict,
                                now_mono: float, ts: float) -> None:
@@ -2004,10 +2058,11 @@ class EdgeApp:
                 tuple(privacy_regions), inference_ms)
         annotated = annotate_detections(
             privacy_frame, visible_dets, inference_ms)
-        if (self.preview_overlay_active(camera_id)
-                and not self._continuous_preview_ready(camera_id)):
-            self.overlay_preview.submit_image(camera_id, annotated)
-        self.preview.submit_image(camera_id, privacy_frame)
+        if not pipe.get("live_preview"):
+            if (self.preview_overlay_active(camera_id)
+                    and not self._continuous_preview_ready(camera_id)):
+                self.overlay_preview.submit_image(camera_id, annotated)
+            self.preview.submit_image(camera_id, privacy_frame)
         tracks = pipe["tracker"].update(frame.ts, visible_dets)
         with self._rules_lock:
             rules = list(pipe["rules"])

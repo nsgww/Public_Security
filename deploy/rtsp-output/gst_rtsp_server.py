@@ -38,7 +38,9 @@ def add_stream(server, mount_points, prefix: str, *,
         f"?camera_id={camera_id}&overlay=1&token={token}"
     )
     factory = GstRtspServer.RTSPMediaFactory()
-    factory.set_shared(False)
+    factory.set_shared(True)
+    if hasattr(factory, "set_stop_on_disconnect"):
+        factory.set_stop_on_disconnect(True)
     factory.set_latency(100)
     factory.set_do_retransmission(False)
     factory.set_suspend_mode(GstRtspServer.RTSPSuspendMode.NONE)
@@ -78,7 +80,11 @@ def main() -> int:
             default_camera=camera, default_mount=mount)
         for prefix, port, camera, mount in streams
     ]
-    server.attach(None)
+    if server.attach(None) == 0:
+        print(
+            f"Detection RTSP output failed to bind 0.0.0.0:{rtsp_port}",
+            file=sys.stderr, flush=True)
+        return 1
 
     for mount in mounts:
         print(

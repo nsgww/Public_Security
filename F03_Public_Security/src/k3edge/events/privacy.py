@@ -36,14 +36,16 @@ def _pixelate(image: np.ndarray, box: tuple[int, int, int, int],
 def _box_from_detection(detection: Any, width: int, height: int):
     """提取像素 xyxy；x/y/w/h 明确按归一化坐标解释，box 按像素解释。"""
     try:
-        if all(hasattr(detection, name) for name in ("x", "y", "w", "h")):
+        box = getattr(detection, "box", None)
+        if box is not None:
+            x1, y1, x2, y2 = [float(value) for value in box[:4]]
+        elif all(hasattr(detection, name) for name in ("x", "y", "w", "h")):
             x1 = float(detection.x) * width
             y1 = float(detection.y) * height
             x2 = (float(detection.x) + float(detection.w)) * width
             y2 = (float(detection.y) + float(detection.h)) * height
         else:
-            x1, y1, x2, y2 = [
-                float(value) for value in getattr(detection, "box")[:4]]
+            return None
     except (AttributeError, TypeError, ValueError, IndexError):
         return None
     left = max(0, min(width, int(np.floor(min(x1, x2)))))

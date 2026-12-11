@@ -2206,6 +2206,8 @@
         var body = JSON.parse(request.responseText);
         if (!body.ok) throw new Error((body.error && body.error.msg) || "上传失败");
         sourcePath.value = body.data.path;
+        sourceWidth.value = "";
+        sourceHeight.value = "";
         setSourceStatus("切换离线视频");
         sourceSave.click();
       } catch (error) {

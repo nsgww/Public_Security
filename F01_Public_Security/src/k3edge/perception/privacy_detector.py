@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from ..config.roles import role_model_file
+from .runtime_lock import run_session
 
 FACE_MODEL = "/var/lib/models/face/yolov5n-face_320_cut.q.onnx"
 PLATE_MODEL = "/var/lib/models/plate/plate_trunc.q.onnx"
@@ -108,20 +109,23 @@ class SensitiveRegionDetector:
 
     def __init__(self, face_model: str = "",
                  plate_model: str = "", conf: float = 0.35,
-                 iou: float = 0.45, max_age_s: float = 1.0):
+                 iou: float = 0.45, max_age_s: float = 1.0,
+                 min_interval_s: float = 1.0):
         self.face_model = (
             face_model or role_model_file("cv-face") or FACE_MODEL)
         self.plate_model = (
             plate_model or role_model_file("cv-plate") or PLATE_MODEL)
         self.conf = float(conf)
         self.iou = float(iou)
-        self.max_age_s = float(max_age_s)
+        self.max_age_s = max(3.0, float(max_age_s))
+        self.min_interval_s = max(0.1, float(min_interval_s))
         self._queue: queue.Queue = queue.Queue(maxsize=1)
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._results: dict[
             str, dict[str, tuple[float, list[PrivacyDetection]]]
         ] = {}
+        self._last_submit: dict[str, float] = {}
         self._model_paths = {
             "face": self.face_model,
             "plate": self.plate_model,
@@ -155,6 +159,12 @@ class SensitiveRegionDetector:
         requested = frozenset(kinds) & {"face", "plate"}
         if self._stop.is_set() or image is None or not requested:
             return False
+        now = time.monotonic()
+        with self._lock:
+            last = self._last_submit.get(str(camera_id), 0.0)
+            if now - last < self.min_interval_s:
+                return False
+            self._last_submit[str(camera_id)] = now
         frame = np.asarray(image)
         if frame.ndim == 2:
             frame = np.stack((frame, frame, frame), axis=-1)
@@ -162,7 +172,7 @@ class SensitiveRegionDetector:
             return False
         item = (
             str(camera_id), np.array(frame[:, :, :3], copy=True),
-            time.monotonic(), requested)
+            now, requested)
         try:
             self._queue.put_nowait(item)
             return True
@@ -222,6 +232,7 @@ class SensitiveRegionDetector:
             },
             "error": "; ".join(errors),
             "count": sum(len(value[1]) for value in valid.values()),
+            "min_interval_s": self.min_interval_s,
         }
 
     def close(self) -> None:
@@ -245,12 +256,19 @@ class SensitiveRegionDetector:
                 self._models[name]["error"] = f"model_not_found: {path}"
             return None
         try:
-            import spacemit_ort  # noqa: F401 - 导入即注册 EP
             import onnxruntime as ort
 
+            use_ep = os.environ.get(
+                "K3_PRIVACY_USE_EP", "0").lower() in (
+                    "1", "true", "yes", "on")
+            if use_ep:
+                import spacemit_ort  # noqa: F401 - 导入即注册 EP
+                providers = [
+                    "SpaceMITExecutionProvider", "CPUExecutionProvider"]
+            else:
+                providers = ["CPUExecutionProvider"]
             session = ort.InferenceSession(
-                path, providers=[
-                    "SpaceMITExecutionProvider", "CPUExecutionProvider"])
+                path, providers=providers)
             providers = session.get_providers()
             with self._lock:
                 self._models[name].update({
@@ -291,11 +309,16 @@ class SensitiveRegionDetector:
                     continue
                 try:
                     detections = detectors[name](session, image)
+                    now = time.monotonic()
                     with self._lock:
                         self._models[name]["error"] = ""
                         camera_results = self._results.setdefault(
                             camera_id, {})
                         camera_results[name] = (submitted_at, detections)
+                        other = "plate" if name == "face" else "face"
+                        state = camera_results.get(other)
+                        if state is not None and now - state[0] > self.max_age_s:
+                            camera_results.pop(other, None)
                 except Exception as exc:
                     with self._lock:
                         self._models[name]["error"] = (
@@ -304,8 +327,13 @@ class SensitiveRegionDetector:
     def _detect_plate(self, session, image) -> list[PrivacyDetection]:
         height, width = image.shape[:2]
         blob, scale, dx, dy = _letterbox(image, 640)
-        outputs = session.run(
-            None, {session.get_inputs()[0].name: blob})
+        outputs = run_session(
+            session, {session.get_inputs()[0].name: blob})
+        outputs = [
+            np.nan_to_num(np.asarray(value, dtype=np.float32),
+                          nan=0.0, posinf=0.0, neginf=0.0)
+            for value in outputs
+        ]
         named = {
             output.name: np.asarray(value)
             for output, value in zip(session.get_outputs(), outputs)
@@ -349,8 +377,13 @@ class SensitiveRegionDetector:
     def _detect_face(self, session, image) -> list[PrivacyDetection]:
         height, width = image.shape[:2]
         blob, scale, dx, dy = _letterbox(image, 320)
-        outputs = session.run(
-            None, {session.get_inputs()[0].name: blob})
+        outputs = run_session(
+            session, {session.get_inputs()[0].name: blob})
+        outputs = [
+            np.nan_to_num(np.asarray(value, dtype=np.float32),
+                          nan=0.0, posinf=0.0, neginf=0.0)
+            for value in outputs
+        ]
         decoded_boxes = []
         decoded_scores = []
         heads = sorted(

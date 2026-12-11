@@ -89,9 +89,9 @@ thresholds are `K3_WATCHDOG_THREADS`, `K3_WATCHDOG_FDS`,
 | `public-security@F02` | 18102 | `journalctl -u public-security@F02` |
 | `public-security@F03` | 18103 | `journalctl -u public-security@F03` |
 
-## F01 检测画面 RTSP 输出
+## F01-F03 检测画面 RTSP 输出
 
-F01 的带检测框 MJPEG 可以转成 RTSP，VLC 播放地址为：
+一个转播服务实例同时提供 F01、F02、F03 三路带检测框 RTSP，VLC 播放地址为：
 
 ```text
 rtsp://192.168.1.179:8554/f01-overlay
@@ -112,6 +112,9 @@ F01 MJPEG（overlay=1）
 MediaMTX 官方当前没有 RISC-V 预编译包，因此使用板端已有的
 GStreamer RTSP Server 提供等价服务，VLC 地址保持
 `rtsp://<板卡IP>:8554/f01-overlay`。
+
+同一挂载点的多个客户端共享一条拉流管道，最后一个客户端断开后自动释放预览连接。
+`f01-rtsp-output@F01/F02/F03` 不要同时启动，否则会在 8554 端口冲突。
 
 启动：
 

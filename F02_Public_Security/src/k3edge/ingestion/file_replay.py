@@ -15,6 +15,7 @@ import numpy as np
 from ..domain import Frame
 from .base import FrameSource
 from .ffmpeg_log import FfmpegLogCapture
+from .file_proxy import prepare_playback_video
 
 
 def _probe(uri: str) -> tuple[int, int, float]:
@@ -32,6 +33,18 @@ def _probe(uri: str) -> tuple[int, int, float]:
     except (ValueError, ZeroDivisionError):
         fps = 0.0
     return w, h, fps
+
+
+def _fit_size(width: int, height: int, req_width: int = 0,
+              req_height: int = 0) -> tuple[int, int]:
+    if width <= 0 or height <= 0:
+        return 0, 0
+    target_w = req_width if req_width > 0 else width
+    target_h = req_height if req_height > 0 else height
+    scale = min(1.0, 704.0 / max(1, target_w), 704.0 / max(1, target_h))
+    fitted_w = max(1, min(704, int(round(target_w * scale))))
+    fitted_h = max(1, min(704, int(round(target_h * scale))))
+    return fitted_w, fitted_h
 
 
 class FileReplaySource(FrameSource):
@@ -64,15 +77,22 @@ class FileReplaySource(FrameSource):
 
     def open(self) -> None:
         self._stop.clear()
+        self.uri, proxy = prepare_playback_video(
+            self.uri, fps=self.fps or 10.0)
         pw, ph, pfps = _probe(self.uri)
-        self.width = self.req_width or pw
-        self.height = self.req_height or ph
+        self.width, self.height = _fit_size(
+            pw, ph, self.req_width, self.req_height)
         if not self.fps:
             self.fps = pfps or 10.0
         self._spawn()
         self._state = "starting"
         print(f"[file] {self.source_id} {self.uri} "
               f"{self.width}x{self.height} @ {self.fps:g}fps")
+        if proxy.get("proxy"):
+            print(
+                f"[file] playback proxy "
+                f"{'cached' if proxy.get('cached') else 'created'}: "
+                f"{self.uri}")
 
     def _spawn(self) -> None:
         if self._stop.is_set():
@@ -80,11 +100,17 @@ class FileReplaySource(FrameSource):
         self._eof.clear()
         self._q = queue.Queue(maxsize=1)
         cmd = [
-            "ffmpeg", "-nostdin", "-v", "error", "-re", "-i", self.uri,
+            "ffmpeg", "-nostdin", "-v", "error", "-threads", "1",
+            "-filter_threads", "1", "-fflags", "nobuffer+discardcorrupt",
+            "-flags", "low_delay", "-stream_loop", "-1" if self.loop else "0",
+            "-re", "-i", self.uri,
         ]
         vf = [f"fps={self.fps:g}"]
         if self.width and self.height:
-            vf.append(f"scale={self.width}:{self.height}")
+            vf.append(
+                f"scale={self.width}:{self.height}:"
+                f"force_original_aspect_ratio=decrease,"
+                f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:color=black")
         cmd += ["-vf", ",".join(vf), "-an", "-f", "rawvideo",
                 "-pix_fmt", "rgb24", "-"]
         self._t0 = time.time()
@@ -97,6 +123,7 @@ class FileReplaySource(FrameSource):
         self._reader.start()
         self._seq = 0
         self._state = "starting"
+        self._last_frame_at = time.monotonic()
 
     def _reader_loop(self, proc: subprocess.Popen,
                      q: queue.Queue) -> None:
@@ -165,7 +192,9 @@ class FileReplaySource(FrameSource):
                     return None
                 if time.monotonic() >= deadline:
                     self._close_proc()
-                    self._state = "error"
+                    self._state = "reconnecting"
+                    if self.loop:
+                        self._spawn()
                     return None
         else:
             return None

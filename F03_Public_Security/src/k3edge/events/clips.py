@@ -15,6 +15,7 @@ import os
 import queue
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -69,12 +70,16 @@ def _encode_ppm_clip(frames: list[tuple[float, np.ndarray]], fps: float,
     if not frames:
         return False, ""
     h, w = frames[0][1].shape[0], frames[0][1].shape[1]
-    os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    out_dir = os.path.dirname(out_path) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    handle, temp_path = tempfile.mkstemp(
+        prefix=".clip-", suffix=".mp4", dir=out_dir)
+    os.close(handle)
     cmd = [
         "ffmpeg", "-y", "-loglevel", "error",
         "-f", "image2pipe", "-framerate", str(fps), "-i", "-",
         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-        "-movflags", "+faststart", out_path,
+        "-movflags", "+faststart", temp_path,
     ]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE,
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -88,10 +93,23 @@ def _encode_ppm_clip(frames: list[tuple[float, np.ndarray]], fps: float,
         proc.stdin.close()
         code = proc.wait(timeout=60)
     except (BrokenPipeError, OSError, subprocess.TimeoutExpired):
-        proc.kill()
+        try:
+            proc.kill()
+            proc.wait(timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
         return False, ""
-    if code != 0 or not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+    if code != 0 or not os.path.exists(temp_path) or os.path.getsize(temp_path) == 0:
+        try:
+            os.unlink(temp_path)
+        except OSError:
+            pass
         return False, ""
+    os.replace(temp_path, out_path)
     digest = hashlib.sha256()
     with open(out_path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):

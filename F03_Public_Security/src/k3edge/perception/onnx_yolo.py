@@ -11,6 +11,7 @@ from pathlib import Path
 import numpy as np
 
 from ..domain import Detection, ObjClass
+from .runtime_lock import run_session
 
 # COCO: 0 person, 1 bicycle, 2 car, 3 motorcycle, 5 bus, 7 truck
 COCO_TO_OBJ = {
@@ -62,6 +63,23 @@ def _raw_yolo_arrays(outputs) -> tuple[np.ndarray, np.ndarray]:
     if scores.shape[1] > 80:
         scores = scores[:, :80]
     return boxes, scores
+
+
+def _sanitize_raw(boxes: np.ndarray,
+                  scores: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    boxes = np.nan_to_num(
+        np.asarray(boxes, dtype=np.float32),
+        nan=0.0, posinf=0.0, neginf=0.0)
+    scores = np.nan_to_num(
+        np.asarray(scores, dtype=np.float32),
+        nan=0.0, posinf=0.0, neginf=0.0)
+    max_score = float(scores.max()) if scores.size else 0.0
+    if max_score > 1.0:
+        if max_score <= 255.5:
+            scores = scores / 255.0
+        else:
+            scores = np.clip(scores, 0.0, 1.0)
+    return boxes, np.clip(scores, 0.0, 1.0)
 
 
 def _resize_bilinear(img: np.ndarray, new_w: int, new_h: int) -> np.ndarray:
@@ -164,8 +182,9 @@ class OnnxYoloDetector:
         canvas, scale, dx, dy = self._letterbox(img)
         blob = np.ascontiguousarray(canvas.transpose(2, 0, 1)[None],
                                     dtype=np.float32) / 255.0
-        outs = self.session.run(None, {self.input_name: blob})
+        outs = run_session(self.session, {self.input_name: blob})
         boxes_xywh, cls_scores = _raw_yolo_arrays(outs)
+        boxes_xywh, cls_scores = _sanitize_raw(boxes_xywh, cls_scores)
         cls_ids = cls_scores.argmax(axis=1)
         confs = cls_scores[np.arange(cls_ids.shape[0]), cls_ids]
         single_class = cls_scores.shape[1] == 1
