@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import mimetypes
 import os
 import queue
@@ -49,6 +50,45 @@ def _config_ui_disabled(handler) -> bool:
         return False
     handler._err("E_NOT_FOUND", "route_not_found", 404)
     return True
+
+
+def _video_upload_index(target: Path) -> Path:
+    return target.parent / "index.json"
+
+
+def _load_video_upload_index(path: Path) -> dict:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_video_upload_index(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handle, tmp_name = tempfile.mkstemp(
+        prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _hash_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 class ApiContext:
     """API 层对编排层的只读依赖集合（避免反向依赖 app）。"""
@@ -1173,6 +1213,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._err("E_BAD_REQUEST", str(exc), 400)
             return
         target.parent.mkdir(parents=True, exist_ok=True)
+        index_path = _video_upload_index(target)
         written = 0
         handle, tmp_name = tempfile.mkstemp(
             prefix=".upload-", suffix=".part", dir=str(target.parent))
@@ -1187,7 +1228,35 @@ class _Handler(BaseHTTPRequestHandler):
                     written += len(chunk)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(tmp_name, target)
+            digest = _hash_file(Path(tmp_name))
+            index = _load_video_upload_index(index_path)
+            cached = index.get(digest)
+            cached_path = Path(str(cached.get("path", ""))) \
+                if isinstance(cached, dict) else None
+            if (cached_path is not None and cached_path.is_file()
+                    and cached_path.stat().st_size == written):
+                os.unlink(tmp_name)
+                target = cached_path
+                reused = True
+                if isinstance(cached, dict):
+                    cached["last_used_at"] = time.strftime(
+                        "%Y-%m-%dT%H:%M:%S%z")
+                    cached["use_count"] = int(cached.get("use_count", 1)) + 1
+                    index[digest] = cached
+                    _save_video_upload_index(index_path, index)
+            else:
+                suffix = target.suffix.lower()
+                target = target.parent / f"{digest[:16]}{suffix}"
+                os.replace(tmp_name, target)
+                index[digest] = {
+                    "path": str(target), "filename": unquote(filename),
+                    "bytes": written, "created_at": time.strftime(
+                        "%Y-%m-%dT%H:%M:%S%z"),
+                    "last_used_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                    "use_count": 1,
+                }
+                _save_video_upload_index(index_path, index)
+                reused = False
         except Exception as exc:
             try:
                 os.unlink(tmp_name)
@@ -1210,6 +1279,8 @@ class _Handler(BaseHTTPRequestHandler):
                 "bytes": written,
                 "filename": Path(playback["path"]).name,
                 "playback_proxy": playback,
+                "sha256": digest,
+                "reused": reused,
             },
         })
 
