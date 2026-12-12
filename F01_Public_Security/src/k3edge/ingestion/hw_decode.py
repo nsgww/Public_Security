@@ -11,6 +11,26 @@ import threading
 _LOCK = threading.Lock()
 _CODECS: dict[tuple[str, int, int], str] = {}
 _AVAILABLE: bool | None = None
+_CLEANED_STALE = False
+
+
+def _cleanup_stale_fifos() -> None:
+    global _CLEANED_STALE
+    if _CLEANED_STALE or os.name != "posix":
+        return
+    _CLEANED_STALE = True
+    tmp = Path(tempfile.gettempdir())
+    for path in tmp.glob("k3_frames_*_*"):
+        try:
+            pid = int(path.name.split("_")[2])
+        except (IndexError, ValueError):
+            continue
+        if pid == os.getpid() or Path(f"/proc/{pid}").exists():
+            continue
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def hw_decode_enabled() -> bool:
@@ -98,7 +118,9 @@ class RawFrameOutput:
     def output_args(self) -> list[str]:
         if not self.enabled:
             return ["-"]
-        self.fifo_path = tempfile.mktemp(prefix="k3_frames_")
+        with _LOCK:
+            _cleanup_stale_fifos()
+        self.fifo_path = tempfile.mktemp(prefix=f"k3_frames_{os.getpid()}_")
         os.mkfifo(self.fifo_path, 0o600)
         self.fd = os.open(self.fifo_path, os.O_RDWR | os.O_NONBLOCK)
         return ["-y", self.fifo_path]

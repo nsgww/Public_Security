@@ -78,6 +78,7 @@ class FileReplaySource(FrameSource):
         self._effective_fps = float(self.fps or 10.0)
         self._used_hw_decode = False
         self._hw_disabled = False
+        self._frames_since_spawn = 0
         self._spawned_at = 0.0
         self.can_retry = bool(loop)
 
@@ -152,9 +153,12 @@ class FileReplaySource(FrameSource):
                 self.uri, software_threads=1 if self._low_fps_preview else 2)
         cmd = [
             "ffmpeg", "-nostdin", "-v", "error", *input_args,
-            "-filter_threads", "1", "-fflags", "nobuffer+discardcorrupt",
-            "-flags", "low_delay",
+            "-filter_threads", "1",
         ]
+        if not self._used_hw_decode:
+            # SpaceMIT h264_stcodec drops High-profile B-frame streams when
+            # input buffering is disabled; offline replay does not need it.
+            cmd += ["-fflags", "nobuffer+discardcorrupt", "-flags", "low_delay"]
         if not self._used_hw_decode:
             cmd += ["-stream_loop", "-1" if self.loop else "0"]
         cmd += ["-re", "-i", self.uri]
@@ -177,6 +181,7 @@ class FileReplaySource(FrameSource):
             daemon=True, name=f"file-{self.source_id}")
         self._reader.start()
         self._seq = 0
+        self._frames_since_spawn = 0
         self._spawned_at = time.monotonic()
         self._state = "starting"
         self._last_frame_at = time.monotonic()
@@ -195,6 +200,7 @@ class FileReplaySource(FrameSource):
                 data = b""
             if len(data) != n:
                 break
+            self._frames_since_spawn += 1
             seq = self._seq
             self._seq += 1
             self._last_frame_at = time.monotonic()
@@ -258,7 +264,8 @@ class FileReplaySource(FrameSource):
                         self._proc is not None
                         and self._proc.poll() is not None):
                     if (self._used_hw_decode
-                            and time.monotonic() - self._spawned_at < 2.0):
+                            and (time.monotonic() - self._spawned_at < 2.0
+                                 or self._frames_since_spawn == 0)):
                         self._hw_disabled = True
                     self._close_proc()
                     if self.loop:

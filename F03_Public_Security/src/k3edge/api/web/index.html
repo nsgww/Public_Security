@@ -2366,6 +2366,22 @@
     else setSourceStatus("");
   }
 
+  function splitPastedRtspCredentials() {
+    var raw = sourceUri.value.trim();
+    var match = raw.match(/^(rtsps?:\/\/)([^\/@\s]+):([^\/@\s]*)@(.+)$/i);
+    if (!match) return;
+    try {
+      sourceUsername.value = decodeURIComponent(match[2]);
+      if (match[3]) sourcePassword.value = decodeURIComponent(match[3]);
+      sourceUri.value = match[1] + match[4];
+      setSourceStatus("已自动填入地址中的账号密码");
+    } catch (e) { /* keep original URI if decoding fails */ }
+  }
+  sourceUri.addEventListener("paste", function () {
+    setTimeout(splitPastedRtspCredentials, 0);
+  });
+  sourceUri.addEventListener("blur", splitPastedRtspCredentials);
+
   sourceToggle.addEventListener("click", toggleSourceEditor);
   sourceType.addEventListener("change", syncSourceEditor);
   sourceDisconnect.addEventListener("click", disconnectSource);

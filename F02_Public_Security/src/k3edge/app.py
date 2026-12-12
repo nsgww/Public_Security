@@ -22,7 +22,7 @@ from .config.models import SiteCfg, ZoneCfg
 from .config.cameras import CameraRegistry
 from .config.credentials import (
     CredentialStore, credential_store_path, resolve_runtime_uri, resolve_uri,
-    stable_credential_ref)
+    split_uri_credentials, stable_credential_ref)
 from .config.model_overrides import (
     normalize_detector, normalize_pose, save_model_override, save_pose_override)
 from .config.roles import (
@@ -1514,13 +1514,29 @@ class EdgeApp:
         payload = dict(raw_source)
         username = str(payload.pop("username", ""))
         password = str(payload.pop("password", ""))
+        _, uri_credential = split_uri_credentials(
+            str(payload.get("uri") or ""))
+        if uri_credential is None and isinstance(
+                payload.get("inference_stream"), dict):
+            _, uri_credential = split_uri_credentials(
+                str(payload["inference_stream"].get("uri") or ""))
+        if uri_credential is not None:
+            if not username:
+                username = uri_credential["username"]
+            if not password and uri_credential["password"]:
+                password = uri_credential["password"]
+                preserve_password = False
+            else:
+                preserve_password = True
+        else:
+            preserve_password = True
         credential_ref = str(
             payload.get("credential_ref") or camera.credential_ref or
             stable_credential_ref(camera_id))
         if username:
             self.credentials.set(
                 credential_ref, username, password,
-                preserve_empty_password=True)
+                preserve_empty_password=preserve_password)
             payload["credential_ref"] = credential_ref
             for name in ("inference_stream", "record_stream"):
                 if isinstance(payload.get(name), dict):
