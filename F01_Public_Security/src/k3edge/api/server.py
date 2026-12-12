@@ -29,7 +29,8 @@ from ..config.versions import (
     config_transaction, get_current_payload, get_draft, list_versions, publish,
     restore_config_state, rollback, save_draft, snapshot_config_state)
 from ..events.evidence import ppm_to_png
-from ..ingestion.file_proxy import prepare_playback_video
+from ..ingestion.file_proxy import start_playback_video
+from ..ingestion.hw_decode import supports_file_hw_decode
 from ..platform.auth import AuthError
 from .runtime_guard import (
     BoundedThreadingHTTPServer, configured_guards, with_runtime_metrics)
@@ -68,6 +69,7 @@ class ApiContext:
                  f01_thresholds_put=None, evidence_get=None,
                  notification_records_get=None,
                  camera_assets_get=None, camera_assets_put=None,
+                 rtsp_history_get=None,
                  onvif_discover=None, onvif_probe=None):
         self.site = site
         self.store = store
@@ -105,6 +107,7 @@ class ApiContext:
         self.evidence_get = evidence_get
         self.camera_assets_get = camera_assets_get
         self.camera_assets_put = camera_assets_put
+        self.rtsp_history_get = rtsp_history_get
         self.onvif_discover = onvif_discover
         self.onvif_probe = onvif_probe
 
@@ -799,6 +802,21 @@ class _Handler(BaseHTTPRequestHandler):
             except KeyError as exc:
                 self._err("E_NOT_FOUND", str(exc), 404)
             return
+        if path == "/api/rtsp-history":
+            try:
+                self.ctx.auth.require(self._token(), "admin", "config")
+            except AuthError as exc:
+                self._err("E_UNAUTHORIZED", str(exc), 401)
+                return
+            if not callable(self.ctx.rtsp_history_get):
+                self._err("E_SOURCES_NOT_READY", "rtsp_history_not_ready", 404)
+                return
+            try:
+                self._ok(self.ctx.rtsp_history_get(
+                    qs.get("camera_id", [""])[0]))
+            except KeyError as exc:
+                self._err("E_NOT_FOUND", str(exc), 404)
+            return
         if path == "/api/onvif/discover":
             try:
                 self.ctx.auth.require(self._token(), "admin", "config")
@@ -1177,15 +1195,20 @@ class _Handler(BaseHTTPRequestHandler):
                 pass
             self._err("E_UPLOAD_FAILED", str(exc), 500)
             return
-        playback_path, playback = prepare_playback_video(
-            str(target), fps=10.0)
+        if supports_file_hw_decode(str(target)):
+            playback = {
+                "status": "ready", "path": str(target),
+                "proxy": False, "reason": "hardware_decode",
+            }
+        else:
+            playback = start_playback_video(str(target), fps=10.0)
         self._send_json({
             "ok": True,
             "data": {
-                "path": playback_path,
+                "path": playback["path"],
                 "original_path": str(target),
                 "bytes": written,
-                "filename": Path(playback_path).name,
+                "filename": Path(playback["path"]).name,
                 "playback_proxy": playback,
             },
         })

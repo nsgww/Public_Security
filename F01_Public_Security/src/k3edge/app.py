@@ -26,6 +26,7 @@ from .config.model_overrides import normalize_detector, save_model_override
 from .config.roles import (
     detector_role, role_model_file, role_runtime_path, resolve_model_file,
     service_roles)
+from .config.rtsp_history import MAX_RTSP_HISTORY, RtspHistoryStore, rtsp_history_path
 from .config.sources import normalize_source, save_source_override
 from .config.thresholds import save_threshold_override
 from .config.versions import load_for_hot_reload
@@ -243,6 +244,14 @@ class EdgeApp:
         self.camera_registry = CameraRegistry(
             Path(config_path).with_suffix(".cameras.json")
             if config_path else Path(data_dir) / "cameras.json")
+        self.rtsp_history = RtspHistoryStore(
+            rtsp_history_path(config_path)
+            if config_path else Path(data_dir) / "rtsp_history.json",
+            site_id=site.site_id)
+        for camera in site.cameras:
+            if camera.source == "rtsp" and camera.uri:
+                self.rtsp_history.record(
+                    camera.uri, source="manual", camera_id=camera.camera_id)
 
         # 平台底座
         self.audit = AuditLog(os.path.join(data_dir, "audit.jsonl"))
@@ -1123,6 +1132,7 @@ class EdgeApp:
                           sources_put=self.update_source,
                           camera_assets_get=self.camera_assets,
                           camera_assets_put=self.update_camera_asset,
+                          rtsp_history_get=self.rtsp_history_for_camera,
                           onvif_discover=self.onvif_discover,
                           onvif_probe=self.onvif_probe,
                           models_get=self.models_for_camera,
@@ -1444,6 +1454,13 @@ class EdgeApp:
         save_source_override(
             self.config_path, self.site.site_id, camera_id,
             clean, scenario_name)
+        if clean["source"] == "rtsp":
+            self.rtsp_history.record(
+                clean["uri"], source="manual", camera_id=camera_id)
+            record_uri = str((clean.get("record_stream") or {}).get("uri", ""))
+            if record_uri and record_uri != clean["uri"]:
+                self.rtsp_history.record(
+                    record_uri, source="manual", camera_id=camera_id)
         camera.source = clean["source"]
         camera.uri = clean["uri"]
         camera.width = clean["width"]
@@ -1463,21 +1480,15 @@ class EdgeApp:
             (item for item in self._pipes
              if item["camera"].camera_id == camera_id), None)
         if pipe is not None:
-            new_source = self._source_factory(camera)
-            new_source.open()
-            old_source = pipe["source"]
             with self._source_lock:
-                pipe["source"] = new_source
-                pipe["tracker"] = CentroidTracker()
-                pipe.pop("_last_state", None)
-                self._bind_source_preview(pipe)
-            try:
-                old_source.close()
-            except Exception:
-                pass
-            self._reset_camera_runtime(camera_id)
-            self._restart_continuous_preview(camera)
-            self.health.update_source(new_source.status())
+                gen = int(pipe.get("_source_gen", 0)) + 1
+                pipe["_source_gen"] = gen
+            new_source = self._source_factory(camera)
+            if clean["source"] == "file":
+                self._switch_source_async(pipe, camera, new_source, gen)
+            else:
+                new_source.open()
+                self._swap_source(pipe, camera, new_source, gen)
         record = dict(camera.record_stream or {})
         if camera.source == "rtsp" and record.get("uri"):
             record_uri = resolve_uri(
@@ -1504,6 +1515,63 @@ class EdgeApp:
         else:
             self.clip_recorder.remove_camera(camera_id)
         return self.sources_for_camera(camera_id)
+
+    def _swap_source(self, pipe: dict, camera, new_source,
+                     gen: int | None = None) -> None:
+        with self._source_lock:
+            if gen is not None and pipe.get("_source_gen") != gen:
+                try:
+                    new_source.close()
+                except Exception:
+                    pass
+                return
+            old_source = pipe["source"]
+            pipe["source"] = new_source
+            pipe["tracker"] = CentroidTracker()
+            pipe.pop("_last_state", None)
+            self._bind_source_preview(pipe)
+        try:
+            if old_source is not new_source:
+                old_source.close()
+        except Exception:
+            pass
+        self._reset_camera_runtime(camera.camera_id)
+        self._restart_continuous_preview(camera)
+        self.health.update_source(new_source.status())
+
+    def _switch_source_async(self, pipe: dict, camera,
+                             new_source, gen: int | None = None) -> None:
+        camera_id = camera.camera_id
+        with self._source_lock:
+            previous = pipe.get("_pending_source")
+            pipe["_pending_source"] = new_source
+        if previous is not None and previous is not new_source:
+            try:
+                previous.close()
+            except Exception:
+                pass
+
+        def _worker() -> None:
+            try:
+                new_source.open()
+            except Exception as exc:
+                self.audit.log(
+                    "video", "source_open_failed",
+                    camera=camera_id, error=str(exc))
+                return
+            with self._source_lock:
+                if (pipe.get("_pending_source") is not new_source
+                        or pipe["camera"].source != "file"
+                        or (gen is not None
+                            and pipe.get("_source_gen") != gen)):
+                    new_source.close()
+                    return
+                pipe.pop("_pending_source", None)
+            self._swap_source(pipe, camera, new_source, gen)
+
+        threading.Thread(
+            target=_worker, daemon=True,
+            name=f"source-open-{camera_id}").start()
 
     def camera_assets(self, camera_id: str = "") -> dict:
         if camera_id:
@@ -1539,12 +1607,32 @@ class EdgeApp:
     def onvif_probe(self, endpoint: str, username: str = "",
                     password: str = "") -> dict:
         client = OnvifClient(endpoint, username, password)
-        device = client.get_device_information()
+        client.get_capabilities()
+        try:
+            device = client.get_device_information()
+        except RuntimeError:
+            device = {}
         profiles = client.get_profiles()
         for profile in profiles:
             token = profile.get("token", "")
             profile["uri"] = client.get_stream_uri(token) if token else ""
+            if profile["uri"]:
+                self.rtsp_history.record(
+                    profile["uri"], source="onvif",
+                    label=str(profile.get("name", "") or token),
+                    endpoint=endpoint)
         return {"device": device, "profiles": profiles}
+
+    def rtsp_history_for_camera(self, camera_id: str = "") -> dict:
+        if camera_id and self.site.camera(camera_id) is None:
+            raise KeyError(f"camera_not_found: {camera_id}")
+        if not camera_id and self.site.cameras:
+            camera_id = self.site.cameras[0].camera_id
+        return {
+            "camera_id": camera_id,
+            "limit": MAX_RTSP_HISTORY,
+            "items": self.rtsp_history.list(),
+        }
 
     def reload_config(self, actor: str = "system") -> dict:
         """发布或回滚后重建感知/规则/信控，保留事件库与审计底座。"""

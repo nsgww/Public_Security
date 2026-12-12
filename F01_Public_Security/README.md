@@ -2,7 +2,7 @@
 
 本项目只包含 F01 人员聚集场景，拥有独立的 `src`、`scripts`、`config`、`tests` 和运行数据目录。
 
-前端对接文档：`docs/F01接口说明.md`
+前端对接文档：`docs/F01接口说明.md`、`../docs/RTSP历史记录接口说明.md`
 
 启动：
 

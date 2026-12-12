@@ -15,7 +15,9 @@ import numpy as np
 from ..domain import Frame
 from .base import FrameSource
 from .ffmpeg_log import FfmpegLogCapture
-from .file_proxy import prepare_playback_video
+from .file_proxy import playback_job, start_playback_video
+from .hw_decode import (
+    RawFrameOutput, decoder_input_args, supports_file_hw_decode)
 
 
 def _probe(uri: str) -> tuple[int, int, float]:
@@ -57,6 +59,8 @@ class FileReplaySource(FrameSource):
         self.loop = loop
         self.width, self.height = self.req_width, self.req_height
         self._proc: subprocess.Popen | None = None
+        self._frame_output: RawFrameOutput | None = None
+        self._lifecycle_lock = threading.Lock()
         self._t0 = 0.0
         self._state = "init"
         self._read_times: list[float] = []
@@ -69,6 +73,12 @@ class FileReplaySource(FrameSource):
         self._dropped = 0
         self._last_frame_at = 0.0
         self._ffmpeg_log = FfmpegLogCapture(f"file:{source_id}")
+        self._pending_proxy_uri = ""
+        self._low_fps_preview = False
+        self._effective_fps = float(self.fps or 10.0)
+        self._used_hw_decode = False
+        self._hw_disabled = False
+        self._spawned_at = 0.0
         self.can_retry = bool(loop)
 
     def set_frame_sink(self, callback) -> None:
@@ -77,8 +87,36 @@ class FileReplaySource(FrameSource):
 
     def open(self) -> None:
         self._stop.clear()
-        self.uri, proxy = prepare_playback_video(
-            self.uri, fps=self.fps or 10.0)
+        if supports_file_hw_decode(self.uri):
+            self._pending_proxy_uri = ""
+            self._low_fps_preview = False
+            pw, ph, pfps = _probe(self.uri)
+            self.width, self.height = _fit_size(
+                pw, ph, self.req_width, self.req_height)
+            if not self.fps:
+                self.fps = pfps or 10.0
+            self._spawn()
+            self._state = "starting"
+            print(
+                f"[file] {self.source_id} hardware decode (h264_stcodec): "
+                f"{self.uri}")
+            return
+        proxy = start_playback_video(self.uri, fps=self.fps or 10.0)
+        if proxy["status"] == "transcoding":
+            self._pending_proxy_uri = self.uri
+            pw, ph, pfps = _probe(self.uri)
+            self.width, self.height = _fit_size(
+                pw, ph, self.req_width, self.req_height)
+            self._low_fps_preview = True
+            self._spawn()
+            self._state = "starting"
+            print(
+                f"[file] {self.source_id} transcoding playback proxy "
+                f"(low-fps preview): {self.uri}")
+            return
+        self._pending_proxy_uri = ""
+        self._low_fps_preview = False
+        self.uri = proxy["path"]
         pw, ph, pfps = _probe(self.uri)
         self.width, self.height = _fit_size(
             pw, ph, self.req_width, self.req_height)
@@ -95,25 +133,43 @@ class FileReplaySource(FrameSource):
                 f"{self.uri}")
 
     def _spawn(self) -> None:
-        if self._stop.is_set():
-            return
+        with self._lifecycle_lock:
+            if self._stop.is_set():
+                return
+            self._spawn_locked()
+
+    def _spawn_locked(self) -> None:
         self._eof.clear()
         self._q = queue.Queue(maxsize=1)
+        self._effective_fps = (
+            min(float(self.fps or 10.0), 4.0)
+            if self._low_fps_preview else float(self.fps or 10.0))
+        if self._hw_disabled:
+            input_args = ["-threads", "1" if self._low_fps_preview else "2"]
+            self._used_hw_decode = False
+        else:
+            input_args, self._used_hw_decode = decoder_input_args(
+                self.uri, software_threads=1 if self._low_fps_preview else 2)
         cmd = [
-            "ffmpeg", "-nostdin", "-v", "error",
-            "-threads", "2", "-filter_threads", "1",
-            "-re", "-i", self.uri,
+            "ffmpeg", "-nostdin", "-v", "error", *input_args,
+            "-filter_threads", "1", "-fflags", "nobuffer+discardcorrupt",
+            "-flags", "low_delay",
         ]
-        vf = [f"fps={self.fps:g}"]
+        if not self._used_hw_decode:
+            cmd += ["-stream_loop", "-1" if self.loop else "0"]
+        cmd += ["-re", "-i", self.uri]
+        vf = [f"fps={self._effective_fps:g}"]
         if self.width and self.height:
             vf.append(
                 f"scale={self.width}:{self.height}:"
                 f"force_original_aspect_ratio=decrease,"
                 f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:color=black")
         cmd += ["-vf", ",".join(vf), "-an", "-f", "rawvideo",
-                "-pix_fmt", "rgb24", "-"]
+                "-pix_fmt", "rgb24"]
+        self._frame_output = RawFrameOutput(self._used_hw_decode)
+        cmd += self._frame_output.output_args()
         self._t0 = time.time()
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+        self._proc = subprocess.Popen(cmd, stdout=self._frame_output.popen_stdout(),
                                       stderr=subprocess.PIPE, bufsize=0)
         self._ffmpeg_log.attach(self._proc)
         self._reader = threading.Thread(
@@ -121,26 +177,24 @@ class FileReplaySource(FrameSource):
             daemon=True, name=f"file-{self.source_id}")
         self._reader.start()
         self._seq = 0
+        self._spawned_at = time.monotonic()
         self._state = "starting"
+        self._last_frame_at = time.monotonic()
 
     def _reader_loop(self, proc: subprocess.Popen,
                      q: queue.Queue) -> None:
         n = self.width * self.height * 3
-        frame = bytearray()
+        output = self._frame_output
+        fallback = (proc.stdout.read if proc.stdout is not None
+                    else lambda size: b"")
         while not self._stop.is_set():
-            remain = n - len(frame)
             try:
-                chunk = (proc.stdout.read(remain)
-                         if proc.stdout is not None and remain > 0 else b"")
+                data = (output.read_exact(n, self._stop, fallback)
+                        if output is not None else b"")
             except (OSError, ValueError):
-                chunk = b""
-            if not chunk:
+                data = b""
+            if len(data) != n:
                 break
-            frame.extend(chunk)
-            if len(frame) != n:
-                continue
-            data = bytes(frame)
-            frame.clear()
             seq = self._seq
             self._seq += 1
             self._last_frame_at = time.monotonic()
@@ -150,7 +204,8 @@ class FileReplaySource(FrameSource):
                     self._frame_sink(data, self.width, self.height)
                 except Exception:
                     pass
-            self._publish(q, (data, seq, self._t0 + seq / self.fps))
+            self._publish(
+                q, (data, seq, self._t0 + seq / self._effective_fps))
         self._eof.set()
 
     def _publish(self, q: queue.Queue, item) -> None:
@@ -168,6 +223,26 @@ class FileReplaySource(FrameSource):
     def read(self) -> Frame | None:
         if self._stop.is_set():
             return None
+        if self._pending_proxy_uri:
+            job = playback_job(self._pending_proxy_uri)
+            if job is None or job["status"] != "transcoding":
+                self._close_proc()
+                original_uri = self._pending_proxy_uri
+                self._pending_proxy_uri = ""
+                self._low_fps_preview = False
+                self.uri = (
+                    job["path"]
+                    if job is not None and job["status"] == "ready"
+                    else original_uri)
+                pw, ph, pfps = _probe(self.uri)
+                self.width, self.height = _fit_size(
+                    pw, ph, self.req_width, self.req_height)
+                if not self.fps:
+                    self.fps = pfps or 10.0
+                if self._stop.is_set():
+                    return None
+                print(f"[file] {self.source_id} switched to playback: {self.uri}")
+                self._spawn()
         if self._proc is None:
             self._spawn()
             if self._proc is None:
@@ -182,6 +257,9 @@ class FileReplaySource(FrameSource):
                 if self._eof.is_set() or (
                         self._proc is not None
                         and self._proc.poll() is not None):
+                    if (self._used_hw_decode
+                            and time.monotonic() - self._spawned_at < 2.0):
+                        self._hw_disabled = True
                     self._close_proc()
                     if self.loop:
                         self._spawn()
@@ -227,6 +305,9 @@ class FileReplaySource(FrameSource):
         return {
             "camera_id": self.source_id,
             "state": state,
+            "stage": "transcoding" if self._pending_proxy_uri else "decode",
+            "transcoding": bool(self._pending_proxy_uri),
+            "low_fps_preview": bool(self._low_fps_preview),
             "loop": bool(self.loop),
             "fps": fps if state == "ok" else 0.0,
             "measured_fps": fps,
@@ -242,14 +323,24 @@ class FileReplaySource(FrameSource):
         self._close_proc()
 
     def _close_proc(self) -> None:
-        if self._proc is not None:
+        with self._lifecycle_lock:
             proc = self._proc
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            self._ffmpeg_log.close(proc)
             self._proc = None
-        if self._reader is not None:
-            self._reader.join(timeout=1.0)
+            output = self._frame_output
+            self._frame_output = None
+            if proc is not None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                self._ffmpeg_log.close(proc)
+                try:
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if output is not None:
+                output.close()
+            reader = self._reader
             self._reader = None
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=1.0)

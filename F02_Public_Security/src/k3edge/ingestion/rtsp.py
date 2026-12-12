@@ -18,6 +18,7 @@ from ..config.credentials import resolve_runtime_uri
 from ..domain import Frame
 from .base import FrameSource
 from .ffmpeg_log import FfmpegLogCapture
+from .hw_decode import RawFrameOutput, decoder_input_args
 
 _BACKOFF = (1, 2, 4, 8, 16, 30)
 
@@ -34,6 +35,7 @@ class RtspSource(FrameSource):
         self.fps = float(fps)
         self._proc: subprocess.Popen | None = None
         self._reader: threading.Thread | None = None
+        self._lifecycle_lock = threading.Lock()
         # 推理慢于视频源时只保留最新画面，避免排队帧造成秒级延迟。
         self._q: queue.Queue = queue.Queue(maxsize=1)
         self._stop = threading.Event()
@@ -50,6 +52,9 @@ class RtspSource(FrameSource):
         self._last_frame_at = 0.0
         self._dropped = 0
         self._frame_sink = None
+        self._used_hw_decode = False
+        self._hw_disabled = False
+        self._frames_since_spawn = 0
         self._probe_started_at = 0.0
         self._probe_thread: threading.Thread | None = None
         self._stream_info = {
@@ -58,6 +63,7 @@ class RtspSource(FrameSource):
             "bitrate_measured_at": "",
         }
         self._ffmpeg_log = FfmpegLogCapture(f"rtsp:{source_id}")
+        self._frame_output: RawFrameOutput | None = None
 
     def set_frame_sink(self, sink) -> None:
         """Receive decoded RGB bytes before they enter the analysis queue."""
@@ -69,8 +75,16 @@ class RtspSource(FrameSource):
         self._next_retry = 0.0
 
     def _spawn(self) -> None:
+        with self._lifecycle_lock:
+            if self._stop.is_set():
+                return
+            self._spawn_locked()
+
+    def _spawn_locked(self) -> None:
         cmd = self.ffmpeg_command()
-        self._proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+        self._frame_output = RawFrameOutput(self._used_hw_decode)
+        cmd += self._frame_output.output_args()
+        self._proc = subprocess.Popen(cmd, stdout=self._frame_output.popen_stdout(),
                                       stderr=subprocess.PIPE, bufsize=0)
         self._ffmpeg_log.attach(self._proc)
         self._q = queue.Queue(maxsize=1)
@@ -80,6 +94,7 @@ class RtspSource(FrameSource):
         self._reader.start()
         self._t0 = time.time()
         self._seq = 0
+        self._frames_since_spawn = 0
         self._spawn_at = time.monotonic()
         self._last_frame_at = 0.0
         if (self._probe_thread is None or not self._probe_thread.is_alive()) \
@@ -138,9 +153,14 @@ class RtspSource(FrameSource):
 
     def ffmpeg_command(self) -> list[str]:
         """Low-latency RTSP command based on the vendor YOLOVision pipeline."""
+        if self._hw_disabled:
+            input_args = ["-threads", "1"]
+            self._used_hw_decode = False
+        else:
+            input_args, self._used_hw_decode = decoder_input_args(self.uri)
         return [
-            "ffmpeg", "-nostdin", "-v", "error",
-            "-threads", "1", "-filter_threads", "1",
+            "ffmpeg", "-nostdin", "-v", "error", *input_args,
+            "-filter_threads", "1",
             "-fflags", "nobuffer+discardcorrupt",
             "-flags", "low_delay",
             "-probesize", "32768", "-analyzeduration", "0",
@@ -152,32 +172,30 @@ class RtspSource(FrameSource):
                     f"scale={self.width}:{self.height}:force_original_aspect_ratio=decrease,"
                     f"pad={self.width}:{self.height}:(ow-iw)/2:(oh-ih)/2:color=black"),
             "-fps_mode", "passthrough",
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+            "-f", "rawvideo", "-pix_fmt", "rgb24",
         ]
 
     def _reader_loop(self, proc: subprocess.Popen, q: queue.Queue) -> None:
         n = self.width * self.height * 3
-        frame = bytearray()
+        output = self._frame_output
+        fallback = (proc.stdout.read if proc.stdout is not None
+                    else lambda size: b"")
         while not self._stop.is_set():
-            remain = n - len(frame)
             try:
-                chunk = (proc.stdout.read(remain)
-                         if proc.stdout is not None and remain > 0 else b"")
+                data = (output.read_exact(n, self._stop, fallback)
+                        if output is not None else b"")
             except (OSError, ValueError):
-                chunk = b""
-            if not chunk:
+                data = b""
+            if len(data) != n:
                 self._publish(q, None)
                 return
-            frame.extend(chunk)
-            if len(frame) == n:
-                data = bytes(frame)
-                frame.clear()
-                if self._frame_sink is not None:
-                    try:
-                        self._frame_sink(data, self.width, self.height)
-                    except Exception:
-                        pass
-                self._publish(q, data)
+            self._frames_since_spawn += 1
+            if self._frame_sink is not None:
+                try:
+                    self._frame_sink(data, self.width, self.height)
+                except Exception:
+                    pass
+            self._publish(q, data)
 
     def _publish(self, q: queue.Queue, data: bytes | None) -> None:
         """覆盖未消费帧，让 read() 始终拿到当前最新画面。"""
@@ -198,10 +216,15 @@ class RtspSource(FrameSource):
         if self._proc is None:
             if time.monotonic() < self._next_retry:
                 return None
-            try:
-                self._spawn()
-            except OSError:
-                self._schedule_retry()
+            with self._lifecycle_lock:
+                if self._stop.is_set():
+                    return None
+                try:
+                    self._spawn_locked()
+                except OSError:
+                    self._schedule_retry()
+                    return None
+            if self._proc is None:
                 return None
         try:
             data = self._q.get(timeout=0.25)
@@ -244,6 +267,11 @@ class RtspSource(FrameSource):
                      stream_role="sub")
 
     def _schedule_retry(self) -> None:
+        if self._used_hw_decode and self._frames_since_spawn == 0:
+            self._hw_disabled = True
+            print(
+                f"[rtsp] {self.source_id} hardware decode unavailable, "
+                "fallback to software")
         delay = _BACKOFF[min(self._attempt, len(_BACKOFF) - 1)]
         self._attempt += 1
         self._state = "reconnecting"
@@ -252,17 +280,27 @@ class RtspSource(FrameSource):
         print(f"[rtsp] {self.source_id} reconnecting in {delay}s")
 
     def _close_proc(self) -> None:
-        if self._proc is not None:
+        with self._lifecycle_lock:
             proc = self._proc
-            try:
-                proc.kill()
-            except OSError:
-                pass
-            self._ffmpeg_log.close(proc)
             self._proc = None
-        if self._reader is not None:
-            self._reader.join(timeout=1)
+            output = self._frame_output
+            self._frame_output = None
+            if proc is not None:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                self._ffmpeg_log.close(proc)
+                try:
+                    proc.wait(timeout=2)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+            if output is not None:
+                output.close()
+            reader = self._reader
             self._reader = None
+        if reader is not None and reader is not threading.current_thread():
+            reader.join(timeout=1)
 
     def status(self) -> dict:
         fps = 0.0

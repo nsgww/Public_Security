@@ -121,6 +121,14 @@ class BoundedThreadingHTTPServer(ThreadingHTTPServer):
         finally:
             self._worker_slots.release()
 
+    def handle_error(self, request, client_address) -> None:
+        import sys
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError,
+                            TimeoutError)):
+            return
+        super().handle_error(request, client_address)
+
 
 def with_runtime_metrics(health_snapshot, limiter: PreviewStreamLimiter):
     """Decorate a health callback without changing existing fields."""

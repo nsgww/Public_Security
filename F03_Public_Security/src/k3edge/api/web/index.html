@@ -2488,11 +2488,17 @@
       setSourceStatus("请先选择离线视频文件", "bad");
       return;
     }
+    var file = sourceFile.files[0];
+    if (file.size > 513 * 1024 * 1024) {
+      setSourceStatus("文件超过 513 MB 上限", "bad");
+      return;
+    }
     var cameraId = selectedCamera || previewCamera;
     var scenario = sceneInfo(cameraId).scenario;
     if (!cameraId || !scenario) return;
-    var file = sourceFile.files[0];
-    setSourceStatus("上传中");
+    sourceUploadTest.disabled = true;
+    sourceSave.disabled = true;
+    setSourceStatus("上传中 0%");
     var request = new XMLHttpRequest();
     request.open("POST", "/api/sources/upload");
     request.setRequestHeader("X-Token", token);
@@ -2504,19 +2510,30 @@
     });
     request.addEventListener("load", function () {
       try {
+        if (request.status < 200 || request.status >= 300) {
+          throw new Error("上传失败（HTTP " + request.status + "）");
+        }
         var body = JSON.parse(request.responseText);
         if (!body.ok) throw new Error((body.error && body.error.msg) || "上传失败");
         sourcePath.value = body.data.path;
         sourceWidth.value = "";
         sourceHeight.value = "";
-        setSourceStatus("切换离线视频");
+        setSourceStatus(
+          body.data.playback_proxy &&
+          body.data.playback_proxy.status === "transcoding"
+            ? "已上传，后台转码中（先低帧率预览）"
+            : "已上传，正在连接");
         sourceSave.click();
       } catch (error) {
         setSourceStatus(error.message, "bad");
+        sourceUploadTest.disabled = false;
+        sourceSave.disabled = false;
       }
     });
     request.addEventListener("error", function () {
       setSourceStatus("上传失败", "bad");
+      sourceUploadTest.disabled = false;
+      sourceSave.disabled = false;
     });
     request.send(file);
   });
@@ -3344,7 +3361,8 @@
   }
 
   function recoverStalledPreview(source) {
-    if (!source || (source.state !== "ok" && source.state !== "stalled") ||
+    if (!source || source.state === "starting" || source.transcoding ||
+        (source.state !== "ok" && source.state !== "stalled") ||
         !previewStreaming) return;
     var previewFps = Number(source.preview_fps) || 0;
     var previewAgeMs = Number(source.preview_age_ms) || 0;

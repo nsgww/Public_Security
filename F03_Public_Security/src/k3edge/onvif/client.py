@@ -5,10 +5,12 @@ import base64
 import hashlib
 import os
 from datetime import datetime, timezone
+import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
 
 SOAP = "http://www.w3.org/2003/05/soap-envelope"
+WSA = "http://www.w3.org/2005/08/addressing"
 WSSE = ("http://docs.oasis-open.org/wss/2004/01/"
         "oasis-200401-wss-wssecurity-secext-1.0.xsd")
 WSU = ("http://docs.oasis-open.org/wss/2004/01/"
@@ -16,6 +18,11 @@ WSU = ("http://docs.oasis-open.org/wss/2004/01/"
 TDS = "http://www.onvif.org/ver10/device/wsdl"
 TRT = "http://www.onvif.org/ver10/media/wsdl"
 TT = "http://www.onvif.org/ver10/schema"
+
+for _prefix, _uri in (
+        ("s", SOAP), ("wsa", WSA), ("wsse", WSSE), ("wsu", WSU),
+        ("tds", TDS), ("trt", TRT), ("tt", TT)):
+    ET.register_namespace(_prefix, _uri)
 
 
 class OnvifError(RuntimeError):
@@ -103,23 +110,73 @@ class OnvifClient:
         self._opener = opener or urllib.request.urlopen
         self._capabilities_loaded = False
 
-    def _envelope(self, action: ET.Element) -> bytes:
+    def _envelope(self, action: ET.Element, endpoint: str = "",
+                  action_uri: str = "") -> bytes:
         envelope = ET.Element(f"{{{SOAP}}}Envelope")
         header = ET.SubElement(envelope, f"{{{SOAP}}}Header")
+        if action_uri:
+            action_node = ET.SubElement(header, f"{{{WSA}}}Action")
+            action_node.set(f"{{{SOAP}}}mustUnderstand", "1")
+            action_node.text = action_uri
+            if endpoint:
+                to_node = ET.SubElement(header, f"{{{WSA}}}To")
+                to_node.set(f"{{{SOAP}}}mustUnderstand", "1")
+                to_node.text = endpoint
         if self.username:
             header.append(build_username_token(self.username, self._password))
         body = ET.SubElement(envelope, f"{{{SOAP}}}Body")
         body.append(action)
         return ET.tostring(envelope, encoding="utf-8", xml_declaration=True)
 
-    def _call(self, endpoint: str, action: ET.Element) -> bytes:
-        payload = self._envelope(action)
+    def _fault_message(self, raw: bytes) -> str:
+        if not raw:
+            return ""
+        try:
+            root = ET.fromstring(raw[:8192])
+        except ET.ParseError:
+            return raw.decode("utf-8", "ignore").strip()[:200]
+        reason = next((
+            (node.text or "").strip() for node in root.iter()
+            if node.tag.rsplit("}", 1)[-1] == "Text" and (node.text or "").strip()
+        ), "")
+        codes = [
+            (node.text or "").strip() for node in root.iter()
+            if node.tag.rsplit("}", 1)[-1] in ("Value", "Subcode")
+            and (node.text or "").strip()
+        ]
+        detail = f"{codes[-1]}: {reason}" if codes and reason else (
+            reason or (codes[-1] if codes else ""))
+        return detail[:240]
+
+    def _call(self, endpoint: str, action: ET.Element,
+              action_uri: str = "") -> bytes:
+        payload = self._envelope(action, endpoint, action_uri)
         request = urllib.request.Request(
             endpoint, data=payload, method="POST",
-            headers={"Content-Type": "application/soap+xml; charset=utf-8"})
+            headers={
+                "Content-Type": "application/soap+xml; charset=utf-8",
+                "Accept": "application/soap+xml, text/xml",
+                **({"SOAPAction": f'"{action_uri}"'} if action_uri else {}),
+            })
         try:
             with self._opener(request, timeout=self.timeout) as response:
                 return response.read()
+        except urllib.error.HTTPError as exc:
+            try:
+                fault = self._fault_message(exc.read())
+            except OSError:
+                fault = ""
+            message = f"HTTP {exc.code} {exc.reason}"
+            if fault:
+                message = f"{message} ({fault})"
+            lowered = message.lower()
+            if exc.code in (401, 403) or "notauthorized" in lowered or "security" in lowered:
+                message += "：摄像机要求 ONVIF 鉴权或账号密码/权限不正确"
+            elif exc.code == 400:
+                message += "：请检查设备端点 URL，或填写有 ONVIF 权限的账号密码"
+            if self._password:
+                message = message.replace(self._password, "***")
+            raise OnvifError(f"ONVIF 请求失败: {message}") from exc
         except Exception as exc:
             message = str(exc)
             if self._password:
@@ -128,12 +185,22 @@ class OnvifClient:
 
     def get_device_information(self) -> dict[str, str]:
         action = ET.Element(f"{{{TDS}}}GetDeviceInformation")
-        return parse_device_information(self._call(self.device_service, action))
+        return parse_device_information(self._call(
+            self.device_service, action, f"{TDS}/GetDeviceInformation"))
 
     def get_capabilities(self) -> dict[str, str]:
         action = ET.Element(f"{{{TDS}}}GetCapabilities")
         ET.SubElement(action, f"{{{TDS}}}Category").text = "Media"
-        payload = self._call(self.device_service, action)
+        try:
+            payload = self._call(
+                self.device_service, action, f"{TDS}/GetCapabilities")
+        except OnvifError as exc:
+            if "HTTP 400" not in str(exc) and "HTTP 500" not in str(exc):
+                raise
+            action = ET.Element(f"{{{TDS}}}GetCapabilities")
+            ET.SubElement(action, f"{{{TDS}}}Category").text = "All"
+            payload = self._call(
+                self.device_service, action, f"{TDS}/GetCapabilities")
         media = parse_media_xaddr(payload)
         if media:
             self.media_service = media
@@ -147,7 +214,8 @@ class OnvifClient:
     def get_profiles(self) -> list[dict[str, str]]:
         self._ensure_media_service()
         action = ET.Element(f"{{{TRT}}}GetProfiles")
-        return parse_profiles(self._call(self.media_service, action))
+        return parse_profiles(self._call(
+            self.media_service, action, f"{TRT}/GetProfiles"))
 
     def get_stream_uri(self, profile_token: str) -> str:
         self._ensure_media_service()
@@ -157,5 +225,6 @@ class OnvifClient:
         transport = ET.SubElement(setup, f"{{{TT}}}Transport")
         ET.SubElement(transport, f"{{{TT}}}Protocol").text = "RTSP"
         ET.SubElement(action, f"{{{TRT}}}ProfileToken").text = profile_token
-        return parse_stream_uri(self._call(self.media_service, action))
+        return parse_stream_uri(self._call(
+            self.media_service, action, f"{TRT}/GetStreamUri"))
 
