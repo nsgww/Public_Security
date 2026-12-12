@@ -19,6 +19,19 @@ sudo bash deploy/one_click_deploy.sh
 若系统缺少 `ensurepip/venv`，脚本会通过 apt 自动安装当前 Python
 版本对应的 `pythonX.Y-venv`，并清理失败遗留的半成品环境。
 
+脚本同时固化以下板端环境要求（与 179 基准板一致）：
+
+- DNS 自检：解析失败时设置临时 DNS（223.5.5.5 / 1.1.1.1，重启失效）。
+- ffmpeg 与 mpp 版本配对：`ffmpeg=7:8.0.1-3ubuntu2bb1` +
+  `mpp=0.1.13` 并 `apt-mark hold mpp`。mpp 1.x 的 soname 变更会导致
+  ffmpeg 硬解瘫痪，必须保持该配对。
+- ONNX Runtime：安装 `python3-spacemit-ort`（SpaceMIT EP），并自动卸载
+  冲突的 Debian `python3-onnxruntime`（会遮蔽厂商包且双库冲突）。
+- OpenCV：安装 `python3-opencv` 用于预览 JPEG 编码加速。
+- RTSP 转播依赖：gst-rtsp-server、openh264enc 等，plugins 固定
+  `1.28.2-1ubuntu1bb1`（bb3 依赖 mpp 1.x，不可安装）。
+- 硬件解码设备权限：udev 规则与 video 组。
+
 重建虚拟环境：
 
 ```bash
@@ -32,6 +45,12 @@ sudo bash deploy/one_click_deploy.sh --recreate
 
 ```bash
 sudo bash deploy/one_click_deploy.sh --no-start
+```
+
+同时安装并启用 RTSP 转播服务（8554 端口）：
+
+```bash
+sudo bash deploy/one_click_deploy.sh --with-rtsp-output
 ```
 
 ## 仅安装 systemd 服务

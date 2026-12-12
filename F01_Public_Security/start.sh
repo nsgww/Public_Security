@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -eu
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 PID_FILE="$ROOT/data/demo.pid"
 LOG_FILE="$ROOT/data/demo.log"
@@ -30,7 +30,7 @@ case "${1:-run}" in
     ;;
   bg)
     if systemctl is-active --quiet public-security@F01.service 2>/dev/null; then
-      echo "F01 由 systemd 托管，请用: sudo systemctl restart public-security@F01" >&2
+      echo "F01 鐢?systemd 鎵樼锛岃鐢? sudo systemctl restart public-security@F01" >&2
       exit 1
     fi
     if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
@@ -55,7 +55,7 @@ case "${1:-run}" in
     ;;
   stop)
     if systemctl is-active --quiet public-security@F01.service 2>/dev/null; then
-      echo "F01 由 systemd 托管，请用: sudo systemctl stop public-security@F01" >&2
+      echo "F01 鐢?systemd 鎵樼锛岃鐢? sudo systemctl stop public-security@F01" >&2
       exit 1
     fi
     if [ -f "$PID_FILE" ] && kill -0 "$(cat "$PID_FILE")" 2>/dev/null; then
